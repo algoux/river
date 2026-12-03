@@ -143,7 +143,8 @@ pub struct SyncMsg {
 pub enum CopyInValue {
     /// `bytes`/`str` content, UTF-8 encoded for `str`.
     Bytes(Vec<u8>),
-    /// Host file whose *content* is copied into the sandbox (never linked).
+    /// Host file whose content and execute bits are copied into the sandbox
+    /// (never linked; other metadata is not copied).
     HostFile(PathBuf),
 }
 

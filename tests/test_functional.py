@@ -188,7 +188,7 @@ def test_copy_in_keys_resolve_against_cwd(river_):
 
 
 def test_copy_in_from_host_file(tmp_path, river_):
-    # An os.PathLike value copies the host file's *content*;
+    # An os.PathLike value copies the host file's content and execute bits;
     # the host file is outside the sandbox and stays there.
     src = tmp_path / "data.bin"
     src.write_bytes(b"\x00\x01binary\xff")
@@ -199,6 +199,20 @@ def test_copy_in_from_host_file(tmp_path, river_):
     )
     assert result.status == "AC", (result.stderr, result.error)
     assert result.stdout == b"\x00\x01binary\xff"
+
+
+def test_copy_in_host_file_preserves_execute_bits(tmp_path, river_):
+    src = tmp_path / "tool"
+    src.write_text(
+        "#!/usr/bin/env python\n"
+        "import os\n"
+        "print(oct(os.stat(__file__).st_mode & 0o111))\n"
+        "print('copied-executable')\n"
+    )
+    src.chmod(0o741)
+    result = river_.exec("/work/tool", copy_in={"tool": src})
+    assert result.status == "AC", (result.stderr, result.error)
+    assert result.stdout == b"0o101\ncopied-executable\n"
 
 
 def test_copy_in_missing_host_file_is_rootfs_error(tmp_path, river_):
@@ -242,8 +256,8 @@ def test_copy_out_nested_and_relative_keys(river_):
 
 
 def test_copy_out_to_host_file_as_path_and_str(tmp_path, river_):
-    # A host path (os.PathLike or str) as the value gets the content
-    # written over it; `files` then only holds the `None` entries.
+    # A host path (os.PathLike or str) receives the content and execute bits;
+    # `files` then only holds the `None` entries.
     dest, dest2, dest3 = (tmp_path / name for name in ("host.txt", "host2.txt", "host3.txt"))
     dest.write_text("old content that must be overwritten")
     result = river_.exec(
@@ -260,6 +274,38 @@ def test_copy_out_to_host_file_as_path_and_str(tmp_path, river_):
     assert dest.read_bytes() == b"A"
     assert dest2.read_bytes() == b"B"
     assert not dest3.exists()
+
+
+def test_copy_out_to_new_host_file_preserves_execute_bits(tmp_path, river_):
+    dest = tmp_path / "tool"
+    result = py(
+        river_,
+        "import os; open('tool', 'w').write('new'); os.chmod('tool', 0o705)",
+        copy_out={"tool": dest},
+    )
+    assert result.status == "AC", (result.stderr, result.error)
+    assert dest.read_text() == "new"
+    assert dest.stat().st_mode & 0o111 == 0o101
+
+
+@pytest.mark.parametrize(
+    ("source_mode", "dest_mode", "expected_mode"),
+    [(0o705, 0o640, 0o741), (0o666, 0o751, 0o640)],
+)
+def test_copy_out_replaces_only_existing_host_execute_bits(
+    tmp_path, river_, source_mode, dest_mode, expected_mode
+):
+    dest = tmp_path / "tool"
+    dest.write_text("old")
+    dest.chmod(dest_mode)
+    result = py(
+        river_,
+        f"import os; open('tool', 'w').write('new'); os.chmod('tool', {source_mode:#o})",
+        copy_out={"tool": dest},
+    )
+    assert result.status == "AC", (result.stderr, result.error)
+    assert dest.read_text() == "new"
+    assert dest.stat().st_mode & 0o777 == expected_mode
 
 
 def test_copy_out_failure_writes_nothing_to_the_host(tmp_path, river_):

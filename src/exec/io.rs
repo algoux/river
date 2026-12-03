@@ -12,8 +12,9 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::exec::CopyInValue;
@@ -75,6 +76,21 @@ fn host_path(work_dir: &Path, sandbox: &Path) -> PathBuf {
     work_dir.join(sandbox.strip_prefix("/work").unwrap())
 }
 
+/// Writes content and, when supplied, makes only the destination's execute
+/// bits match the source. Operating on the open fd keeps the metadata and
+/// permission changes on the same file as the write.
+fn write_with_exec_bits(path: &Path, data: &[u8], source_mode: Option<u32>) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    if let Some(source_mode) = source_mode {
+        let mut permissions = file.metadata()?.permissions();
+        let mode = (permissions.mode() & !0o111) | (source_mode & 0o111);
+        permissions.set_mode(mode);
+        file.set_permissions(permissions)?;
+    }
+    Ok(())
+}
+
 /// Writes every copy_in entry into the host work directory.
 /// Nested keys get their parent directories created. The directory was
 /// created by river a moment ago and nothing else has seen it yet, so
@@ -91,13 +107,19 @@ pub fn write_copy_in(
                 .map_err(|e| format!("copy_in {key:?}: cannot create {}: {e}", parent.display()))?;
         }
         match value {
-            CopyInValue::Bytes(data) => fs::write(&host, data)
+            CopyInValue::Bytes(data) => write_with_exec_bits(&host, data, None)
                 .map_err(|e| format!("copy_in {key:?}: cannot write {}: {e}", host.display())),
             CopyInValue::HostFile(src) => {
-                let data = fs::read(src).map_err(|e| {
-                    format!("copy_in {key:?}: cannot read {}: {e}", src.display())
+                let mut source = File::open(src)
+                    .map_err(|e| format!("copy_in {key:?}: cannot open {}: {e}", src.display()))?;
+                let source_meta = source.metadata().map_err(|e| {
+                    format!("copy_in {key:?}: cannot inspect {}: {e}", src.display())
                 })?;
-                fs::write(&host, data)
+                let mut data = Vec::with_capacity(source_meta.len() as usize);
+                source
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("copy_in {key:?}: cannot read {}: {e}", src.display()))?;
+                write_with_exec_bits(&host, &data, Some(source_meta.permissions().mode()))
                     .map_err(|e| format!("copy_in {key:?}: cannot write {}: {e}", host.display()))
             }
         }?;
@@ -194,11 +216,18 @@ impl CopyOutFailure {
     }
 }
 
-/// Retrieves every copy_out entry: `None` values land in
-/// `r.files[key]`, host paths get the content written over them. Every
-/// entry is read first and the host destinations are written only once
-/// all of them succeeded, so a failing run leaves no half-written host
-/// files; the first failing entry aborts the collection.
+struct PendingHostWrite {
+    key: String,
+    dest: String,
+    data: Vec<u8>,
+    source_mode: u32,
+}
+
+/// Retrieves every copy_out entry: `None` values land in `r.files[key]`,
+/// host paths receive the content and source execute bits. Every entry is
+/// read first and host destinations are written only once all reads succeed,
+/// so a read failure leaves host files untouched; the first failing entry
+/// aborts the collection.
 pub fn read_copy_out(
     work_fd: RawFd,
     cwd: &str,
@@ -206,7 +235,7 @@ pub fn read_copy_out(
     limit: Option<u64>,
 ) -> Result<Vec<(String, Vec<u8>)>, CopyOutFailure> {
     let mut files = Vec::new();
-    let mut host_writes: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut host_writes = Vec::new();
     for (key, dest) in items {
         let sandbox = sandbox_path(key, cwd).map_err(|e| CopyOutFailure::new(key, e))?;
         let mut file = open_beneath(work_fd, &sandbox)
@@ -240,12 +269,25 @@ pub fn read_copy_out(
         }
         match dest {
             None => files.push((key.clone(), data)),
-            Some(dest) => host_writes.push((key.clone(), dest.clone(), data)),
+            Some(dest) => host_writes.push(PendingHostWrite {
+                key: key.clone(),
+                dest: dest.clone(),
+                data,
+                source_mode: meta.permissions().mode(),
+            }),
         }
     }
-    for (key, dest, data) in host_writes {
-        fs::write(&dest, &data).map_err(|e| {
-            CopyOutFailure::new(&key, format!("cannot be written to {}: {e}", dest))
+    for pending in host_writes {
+        write_with_exec_bits(
+            Path::new(&pending.dest),
+            &pending.data,
+            Some(pending.source_mode),
+        )
+        .map_err(|e| {
+            CopyOutFailure::new(
+                &pending.key,
+                format!("cannot be written to {}: {e}", pending.dest),
+            )
         })?;
     }
     Ok(files)

@@ -103,6 +103,8 @@ with River("/rootfs/python") as river:
 
 `ExecResult` 还带有 `stdout` / `stderr`（`bytes | None`，指定了 `*_file` 时为 `None`）、`files`（`copy_out` 中值为 `None` 的那些条目）以及 `error`（非 `AC` 判定背后的人类可读原因）。
 
+`copy_in` 的 `os.PathLike` 源文件以及写入宿主路径的 `copy_out`，都会在复制内容之外保留源文件的三组执行位（`mode & 0o111`）；不会复制其他权限或元数据。覆盖已有 `copy_out` 目标时仅调整执行位；`bytes`/`str` 输入和 `copy_out=None` 仍只包含内容。
+
 判定：`AC` —— 退出码 0；`RE` —— 非零退出或被信号杀死（`signal` 指明是哪个）；`TLE` —— 墙钟时间或 CPU 预算耗尽；`MLE` —— cgroup 把整棵进程树 OOM 杀掉；`OLE` —— 输出超过上限。同时命中时按 `OLE` > `MLE` > `TLE` > `AC`/`RE` 优先。
 
 沙箱内的任何结束状态都会落到 `ExecResult` 里；只有准备阶段的失败才抛异常 —— `ExecSetupError`（带失败步骤，例如 `child.mount.proc`）、`RootfsError`，以及 `CopyOutError`（它的 `.result` 保存了已完成的那次运行）。它们都继承自 `river.RiverError`，`KernelTooOldError`、`UserNamespaceDeniedError` 和 `CgroupNotDelegatedError`（`doctor()` 在第一个失败检查上抛出的那个）也一样。

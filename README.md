@@ -126,6 +126,12 @@ with River("/rootfs/python") as river:
 `*_file` was given), `files` (the `copy_out` entries whose value was `None`)
 and `error` (the human-readable reason behind any non-`AC` verdict).
 
+Path-valued `copy_in` sources and `copy_out` destinations preserve the source
+file's three execute bits (`mode & 0o111`) in addition to its contents. Other
+permissions and metadata are not copied. For an existing `copy_out` destination,
+only its execute bits are changed; `bytes`/`str` inputs and `copy_out=None`
+remain content-only.
+
 Verdicts: `AC` — exited 0; `RE` — nonzero exit or killed by a signal (`signal`
 names it); `TLE` — the wall clock or the CPU budget ran out; `MLE` — the
 cgroup OOM-killed the tree; `OLE` — output past the cap. Ties resolve as

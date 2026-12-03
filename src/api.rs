@@ -268,7 +268,8 @@ fn extract_envs(py: Python<'_>, value: Py<PyAny>) -> PyResult<HashMap<String, St
     Ok(out)
 }
 
-/// `Mapping[str, bytes | str | os.PathLike]` → copy_in entries.
+/// `Mapping[str, bytes | str | os.PathLike]` → copy_in entries. Path sources
+/// preserve their execute bits; other metadata is not copied.
 fn extract_copy_in(py: Python<'_>, value: Py<PyAny>) -> PyResult<Vec<(String, CopyInValue)>> {
     let bound = value.bind(py);
     let items = bound.call_method0("items")?;
@@ -294,8 +295,8 @@ fn extract_copy_in(py: Python<'_>, value: Py<PyAny>) -> PyResult<Vec<(String, Co
 }
 
 /// `Mapping[str, None | str | os.PathLike]` → copy_out entries: a host path
-/// as `str` or `os.PathLike` gets the content written
-/// over it, `None` keeps the content in `ExecResult.files`.
+/// receives the content and source execute bits; `None` keeps only the content
+/// in `ExecResult.files`. Other metadata is not copied.
 fn extract_copy_out(py: Python<'_>, value: Py<PyAny>) -> PyResult<Vec<(String, Option<String>)>> {
     let bound = value.bind(py);
     let items = bound.call_method0("items")?;
