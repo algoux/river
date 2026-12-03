@@ -28,7 +28,8 @@ const MIN_KERNEL: (u32, u32) = (6, 8);
 const KERNEL_FIX: &str = "run river on Linux 6.8 or newer";
 const USERNS_FIX: &str = "allow unprivileged user namespaces: `sysctl -w user.max_user_namespaces=15000` and, on Ubuntu 23.10+, `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`";
 const CGROUP_FIX: &str = "start the program inside a delegated cgroup, e.g. `systemd-run --user --scope -p Delegate=yes python app.py`, or in a user service with Delegate=yes";
-const WORKDIR_FIX: &str = "point XDG_RUNTIME_DIR at a writable tmpfs directory, or make /dev/shm writable";
+const WORKDIR_FIX: &str =
+    "point XDG_RUNTIME_DIR at a writable tmpfs directory, or make /dev/shm writable";
 
 /// Runs every preflight check. With `raise_on_fail` the first failed check raises
 /// the very exception `River()` would raise; otherwise the full report is returned.
@@ -68,7 +69,9 @@ fn error_for(check: &Check) -> PyErr {
     };
     match check.0.as_str() {
         "kernel" => KernelTooOldError::new_err(message),
-        "userns.max" | "userns.apparmor" | "userns.probe" => UserNamespaceDeniedError::new_err(message),
+        "userns.max" | "userns.apparmor" | "userns.probe" => {
+            UserNamespaceDeniedError::new_err(message)
+        }
         "cgroup" => CgroupNotDelegatedError::new_err(message),
         _ => RiverError::new_err(message),
     }
@@ -127,7 +130,11 @@ fn check_kernel() -> Check {
     let min = format!("{}.{}", MIN_KERNEL.0, MIN_KERNEL.1);
     match parse_kernel_version(&u.release) {
         Some(v) if v >= MIN_KERNEL => ok("kernel", format!("{} (>= {min})", u.release)),
-        Some(_) => fail("kernel", format!("{} is older than {min}", u.release), KERNEL_FIX),
+        Some(_) => fail(
+            "kernel",
+            format!("{} is older than {min}", u.release),
+            KERNEL_FIX,
+        ),
         None => fail(
             "kernel",
             format!("cannot parse kernel release {:?}", u.release),
@@ -169,12 +176,15 @@ fn check_apparmor() -> Check {
         ),
         Ok(s) => fail(
             "userns.apparmor",
-            format!("kernel.apparmor_restrict_unprivileged_userns={s} (AppArmor blocks unprivileged user namespaces)"),
+            format!(
+                "kernel.apparmor_restrict_unprivileged_userns={s} (AppArmor blocks unprivileged user namespaces)"
+            ),
             "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
         ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => ok(
             "userns.apparmor",
-            "kernel.apparmor_restrict_unprivileged_userns is not present (no AppArmor restriction)".to_string(),
+            "kernel.apparmor_restrict_unprivileged_userns is not present (no AppArmor restriction)"
+                .to_string(),
         ),
         Err(e) => fail(
             "userns.apparmor",
@@ -283,7 +293,13 @@ pub fn workdir_base() -> Result<PathBuf, String> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&base)
-        .or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
+        .or_else(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
         .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
     let meta = fs::metadata(&base).map_err(|e| format!("cannot stat {}: {e}", base.display()))?;
     if meta.uid() != euid() {
@@ -323,9 +339,23 @@ fn check_landlock_abi() -> Check {
 
 /// Directories and regular files river needs as mount points inside the rootfs
 /// Missing ones are always created; existing ones untouched.
-const MOUNT_DIRS: [&str; 7] = ["proc", "sys", "dev/pts", "dev/shm", "dev/mqueue", "tmp", "work"];
-const MOUNT_FILES: [&str; 6] =
-    ["dev/null", "dev/zero", "dev/full", "dev/random", "dev/urandom", "dev/ptmx"];
+const MOUNT_DIRS: [&str; 7] = [
+    "proc",
+    "sys",
+    "dev/pts",
+    "dev/shm",
+    "dev/mqueue",
+    "tmp",
+    "work",
+];
+const MOUNT_FILES: [&str; 6] = [
+    "dev/null",
+    "dev/zero",
+    "dev/full",
+    "dev/random",
+    "dev/urandom",
+    "dev/ptmx",
+];
 
 pub struct RootfsInfo {
     /// Canonical absolute path of the rootfs.
@@ -386,7 +416,10 @@ fn parse_meta(py: Python<'_>, meta: &Path, text: &str) -> PyResult<HashMap<Strin
     let parsed = (|| -> PyResult<HashMap<String, String>> {
         let json = py.import("json")?;
         let meta: Bound<'_, PyDict> = json.call_method1("loads", (text,))?.extract()?;
-        let envs = meta.get_item("envs")?.map(|envs| envs.extract()).transpose()?;
+        let envs = meta
+            .get_item("envs")?
+            .map(|envs| envs.extract())
+            .transpose()?;
         Ok(envs.unwrap_or_default())
     })();
     parsed.map_err(|e| RootfsError::new_err(format!("{}: {e}", meta.display())))

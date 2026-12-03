@@ -34,7 +34,12 @@ pyo3::create_exception!(
     RiverError,
     "The process does not run inside a delegated cgroup v2 subtree."
 );
-pyo3::create_exception!(river, RootfsError, RiverError, "The rootfs directory cannot be used.");
+pyo3::create_exception!(
+    river,
+    RootfsError,
+    RiverError,
+    "The rootfs directory cannot be used."
+);
 pyo3::create_exception!(
     river,
     ExecSetupError,
@@ -251,9 +256,9 @@ fn is_pathlike(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
 fn fspath(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<String> {
     let os = py.import("os")?;
     let resolved = os.getattr("fspath")?.call1((value,))?;
-    resolved.extract::<String>().map_err(|_| {
-        PyTypeError::new_err("paths must be str, not bytes")
-    })
+    resolved
+        .extract::<String>()
+        .map_err(|_| PyTypeError::new_err("paths must be str, not bytes"))
 }
 
 /// `Mapping[str, str]` → `HashMap<String, String>` (passed `envs`).
@@ -327,7 +332,11 @@ fn failure_to_err(py: Python<'_>, failure: ExecFailure) -> PyErr {
         ExecFailure::BadParams(msg) => PyValueError::new_err(msg),
         ExecFailure::Rootfs(msg) => RootfsError::new_err(msg),
         ExecFailure::Host(msg) => RiverError::new_err(msg),
-        ExecFailure::Setup { step, errno, context } => {
+        ExecFailure::Setup {
+            step,
+            errno,
+            context,
+        } => {
             // ExecSetupError carries the step name and the errno text.
             let errno_text = if errno == 0 {
                 String::new()
@@ -341,7 +350,11 @@ fn failure_to_err(py: Python<'_>, failure: ExecFailure) -> PyErr {
             };
             ExecSetupError::new_err(msg)
         }
-        ExecFailure::CopyOut { key, reason, result } => {
+        ExecFailure::CopyOut {
+            key,
+            reason,
+            result,
+        } => {
             // `.result` carries the run that finished before
             // copy_out failed, so the caller keeps the verdict and metrics.
             // (This function returns PyErr, not PyResult, so the ? operator
@@ -448,7 +461,10 @@ impl ExecResult {
                 None => "None".to_string(),
             })
         };
-        let opt = |v: &Option<i32>| v.map(|v| v.to_string()).unwrap_or_else(|| "None".to_string());
+        let opt = |v: &Option<i32>| {
+            v.map(|v| v.to_string())
+                .unwrap_or_else(|| "None".to_string())
+        };
         let quoted = |s: &Option<String>| {
             s.as_deref()
                 .map(|s| format!("'{s}'"))

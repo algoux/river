@@ -9,7 +9,7 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::RawFd;
 
-use landlock::{Access, ABI, AccessFs, BitFlags};
+use landlock::{ABI, Access, AccessFs, BitFlags};
 
 /// Access rights river handles, each paired with the ABI that introduced it
 /// Read/execute rights are never handled: the rootfs is
@@ -190,11 +190,7 @@ pub unsafe fn child_apply(masks: &Masks) -> i32 {
     // SAFETY: plain syscall on a ruleset fd we own.
     let r = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset_fd, 0u32) };
     unsafe { libc::close(ruleset_fd as RawFd) };
-    if r < 0 {
-        errno()
-    } else {
-        0
-    }
+    if r < 0 { errno() } else { 0 }
 }
 
 fn errno() -> i32 {

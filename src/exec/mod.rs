@@ -298,7 +298,10 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         std::env::var_os("RIVER_HARDENING").is_some_and(|v| v == std::ffi::OsStr::new("off"));
     log(
         debug,
-        &format!("exec starting: executable={:?} cwd={:?}", p.executable, p.cwd),
+        &format!(
+            "exec starting: executable={:?} cwd={:?}",
+            p.executable, p.cwd
+        ),
     );
 
     // 2. The run cgroup: every limit knob, the sandbox process tree and the
@@ -308,10 +311,12 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         memory_limit_bytes: p.memory_limit_bytes,
         proc_limit: p.proc_limit,
     };
-    let run_cg = std::sync::Arc::new(
-        cgroup::RunCgroup::create(&run_knobs).map_err(ExecFailure::Host)?,
+    let run_cg =
+        std::sync::Arc::new(cgroup::RunCgroup::create(&run_knobs).map_err(ExecFailure::Host)?);
+    log(
+        debug,
+        &format!("run cgroup ready: {}", run_cg.path().display()),
     );
-    log(debug, &format!("run cgroup ready: {}", run_cg.path().display()));
 
     // 3. The host work directory and copy_in.
     let base = preflight::workdir_base().map_err(ExecFailure::Host)?;
@@ -319,9 +324,8 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     let work_dir = base
         .join(std::process::id().to_string())
         .join(SEQ.fetch_add(1, Ordering::Relaxed).to_string());
-    fs::create_dir_all(&work_dir).map_err(|e| {
-        ExecFailure::Host(format!("cannot create {}: {e}", work_dir.display()))
-    })?;
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| ExecFailure::Host(format!("cannot create {}: {e}", work_dir.display())))?;
     // Removed when the run ends, whatever happened.
     struct WorkCleanup<'a>(&'a Path);
     impl Drop for WorkCleanup<'_> {
@@ -344,7 +348,10 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     } else {
         let programs = seccomp::build_programs().map_err(ExecFailure::Host)?;
         let sizes: Vec<String> = programs.iter().map(|p| p.len().to_string()).collect();
-        log(debug, &format!("seccomp programs ({} instructions)", sizes.join(" + ")));
+        log(
+            debug,
+            &format!("seccomp programs ({} instructions)", sizes.join(" + ")),
+        );
         programs
     };
     let landlock_masks = if hardening_off {
@@ -371,39 +378,38 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         // SAFETY: each raw fd is wrapped exactly once, right after creation.
         unsafe { (OwnedFd::from_raw_fd(a), OwnedFd::from_raw_fd(b)) }
     };
-    let (stdout_parent, stdout_child): (Option<OwnedFd>, Option<OwnedFd>) = if p.stdout_file.is_none()
-    {
-        let (r, w) = io::pipe()
-            .map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
-        io::set_nonblock(r)
-            .map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
-        // SAFETY: each raw fd is wrapped exactly once, right after creation.
-        (
-            Some(unsafe { OwnedFd::from_raw_fd(r) }),
-            Some(unsafe { OwnedFd::from_raw_fd(w) }),
-        )
-    } else {
-        (None, None)
-    };
-    let (stderr_parent, stderr_child): (Option<OwnedFd>, Option<OwnedFd>) = if p.stderr_file.is_none()
-    {
-        let (r, w) = io::pipe()
-            .map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
-        io::set_nonblock(r)
-            .map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
-        // SAFETY: each raw fd is wrapped exactly once, right after creation.
-        (
-            Some(unsafe { OwnedFd::from_raw_fd(r) }),
-            Some(unsafe { OwnedFd::from_raw_fd(w) }),
-        )
-    } else {
-        (None, None)
-    };
+    let (stdout_parent, stdout_child): (Option<OwnedFd>, Option<OwnedFd>) =
+        if p.stdout_file.is_none() {
+            let (r, w) =
+                io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
+            io::set_nonblock(r)
+                .map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
+            // SAFETY: each raw fd is wrapped exactly once, right after creation.
+            (
+                Some(unsafe { OwnedFd::from_raw_fd(r) }),
+                Some(unsafe { OwnedFd::from_raw_fd(w) }),
+            )
+        } else {
+            (None, None)
+        };
+    let (stderr_parent, stderr_child): (Option<OwnedFd>, Option<OwnedFd>) =
+        if p.stderr_file.is_none() {
+            let (r, w) =
+                io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            io::set_nonblock(r)
+                .map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            // SAFETY: each raw fd is wrapped exactly once, right after creation.
+            (
+                Some(unsafe { OwnedFd::from_raw_fd(r) }),
+                Some(unsafe { OwnedFd::from_raw_fd(w) }),
+            )
+        } else {
+            (None, None)
+        };
     let (stdin_child, stdin_parent): (Option<OwnedFd>, Option<OwnedFd>) = if p.stdin.is_some() {
-        let (r, w) = io::pipe()
-            .map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
-        io::set_nonblock(w)
-            .map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
+        let (r, w) =
+            io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
+        io::set_nonblock(w).map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
         // SAFETY: each raw fd is wrapped exactly once, right after creation.
         (
             Some(unsafe { OwnedFd::from_raw_fd(r) }),
@@ -597,7 +603,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
                 step: "parent.supervise",
                 errno: 0,
                 context: msg,
-            })
+            });
         }
     };
 
@@ -620,7 +626,11 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
             Some(step) => (step.name(), String::new()),
             None => ("child", format!("unknown step {raw_step}")),
         };
-        return Err(ExecFailure::Setup { step, errno, context });
+        return Err(ExecFailure::Setup {
+            step,
+            errno,
+            context,
+        });
     }
 
     // With the pid-1 reap the namespace teardown kills the rest of the
@@ -683,7 +693,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
                 key: failure.key,
                 reason: failure.reason,
                 result: Box::new(outcome),
-            })
+            });
         }
     };
     outcome.files = files;

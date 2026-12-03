@@ -194,7 +194,9 @@ fn describe_open_error(e: &io::Error) -> String {
                 .to_string()
         }
         Some(libc::EXDEV) => "leaves /work, which copy_out refuses".to_string(),
-        Some(libc::ENOTDIR) => "is not a regular file (a path component is not a directory)".to_string(),
+        Some(libc::ENOTDIR) => {
+            "is not a regular file (a path component is not a directory)".to_string()
+        }
         _ => format!("cannot be opened: {e}"),
     }
 }
@@ -245,13 +247,19 @@ pub fn read_copy_out(
             .metadata()
             .map_err(|e| CopyOutFailure::new(key, format!("cannot be inspected: {e}")))?;
         if !meta.is_file() {
-            return Err(CopyOutFailure::new(key, "is not a regular file".to_string()));
+            return Err(CopyOutFailure::new(
+                key,
+                "is not a regular file".to_string(),
+            ));
         }
         if let Some(limit) = limit {
             if meta.len() > limit {
                 return Err(CopyOutFailure::new(
                     key,
-                    format!("is {} bytes, above copy_out_limit_bytes={limit}", meta.len()),
+                    format!(
+                        "is {} bytes, above copy_out_limit_bytes={limit}",
+                        meta.len()
+                    ),
                 ));
             }
         }
@@ -263,7 +271,10 @@ pub fn read_copy_out(
             if data.len() as u64 > limit {
                 return Err(CopyOutFailure::new(
                     key,
-                    format!("is {} bytes, above copy_out_limit_bytes={limit}", data.len()),
+                    format!(
+                        "is {} bytes, above copy_out_limit_bytes={limit}",
+                        data.len()
+                    ),
                 ));
             }
         }
@@ -317,7 +328,8 @@ pub fn socketpair_seqpacket() -> io::Result<(RawFd, RawFd)> {
             0,
             fds.as_mut_ptr(),
         )
-    } < 0 {
+    } < 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok((fds[0], fds[1]))

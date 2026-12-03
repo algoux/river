@@ -7,7 +7,7 @@
 
 use std::ffi::CStr;
 
-use super::{caps, idmap, landlock, mount, seccomp, ChildSpec, Step, SyncMsg};
+use super::{ChildSpec, Step, SyncMsg, caps, idmap, landlock, mount, seccomp};
 
 /// Host device nodes bound into every sandbox (`child.mount.dev_*`):
 /// userns-created `mknod` nodes are unusable, so the
@@ -34,7 +34,15 @@ pub unsafe fn entry(spec: &ChildSpec) -> ! {
 unsafe fn run(spec: &ChildSpec) -> ! {
     // a: PDEATHSIG first (`child.pdeathsig`).
     // SAFETY: prctl with a scalar argument.
-    let r = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) };
+    let r = unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        )
+    };
     if r < 0 {
         // SAFETY: reports (step, errno) on the sync socket and exits.
         unsafe { fail(spec, Step::Pdeathsig, errno()) };
@@ -59,9 +67,7 @@ unsafe fn run(spec: &ChildSpec) -> ! {
     //    handing control over.
     let mut go = [0u8; 1];
     // SAFETY: plain read(2) on the inherited sync socket.
-    let n = unsafe {
-        libc::read(spec.sync_fd, go.as_mut_ptr() as *mut libc::c_void, go.len())
-    };
+    let n = unsafe { libc::read(spec.sync_fd, go.as_mut_ptr() as *mut libc::c_void, go.len()) };
     if n != 1 {
         // Parent gone or sync closed: there is nobody to report to.
         // SAFETY: exits without flushing anything.
@@ -143,7 +149,13 @@ unsafe fn run(spec: &ChildSpec) -> ! {
             fail(spec, Step::MountDevpts, e);
         }
         // child.mount.shm / mqueue / tmp.
-        let e = mount::mount(c"tmpfs", c"./dev/shm", Some(c"tmpfs"), 0, Some(c"mode=1777"));
+        let e = mount::mount(
+            c"tmpfs",
+            c"./dev/shm",
+            Some(c"tmpfs"),
+            0,
+            Some(c"mode=1777"),
+        );
         if e != 0 {
             fail(spec, Step::MountShm, e);
         }
@@ -180,7 +192,11 @@ unsafe fn run(spec: &ChildSpec) -> ! {
         if fd < 0 {
             fail(spec, Step::MountWork, -fd);
         }
-        let e = mount::mount_setattr(fd, mount::MOUNT_ATTR_NOSUID | mount::MOUNT_ATTR_NODEV, false);
+        let e = mount::mount_setattr(
+            fd,
+            mount::MOUNT_ATTR_NOSUID | mount::MOUNT_ATTR_NODEV,
+            false,
+        );
         if e != 0 {
             libc::close(fd);
             fail(spec, Step::MountWork, e);
@@ -277,31 +293,46 @@ unsafe fn run(spec: &ChildSpec) -> ! {
             }
         }
         if let Some(v) = spec.rlimits.fsize {
-            let rl = libc::rlimit { rlim_cur: v, rlim_max: v };
+            let rl = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
             if libc::setrlimit(libc::RLIMIT_FSIZE, &rl) != 0 {
                 fail(spec, Step::RlimitFsize, errno());
             }
         }
         if let Some(v) = spec.rlimits.nproc {
-            let rl = libc::rlimit { rlim_cur: v, rlim_max: v };
+            let rl = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
             if libc::setrlimit(libc::RLIMIT_NPROC, &rl) != 0 {
                 fail(spec, Step::RlimitNproc, errno());
             }
         }
         if let Some(v) = spec.rlimits.nofile {
-            let rl = libc::rlimit { rlim_cur: v, rlim_max: v };
+            let rl = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
             if libc::setrlimit(libc::RLIMIT_NOFILE, &rl) != 0 {
                 fail(spec, Step::RlimitNofile, errno());
             }
         }
         if let Some(v) = spec.rlimits.stack {
-            let rl = libc::rlimit { rlim_cur: v, rlim_max: v };
+            let rl = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
             if libc::setrlimit(libc::RLIMIT_STACK, &rl) != 0 {
                 fail(spec, Step::RlimitStack, errno());
             }
         }
         if let Some(v) = spec.rlimits.as_bytes {
-            let rl = libc::rlimit { rlim_cur: v, rlim_max: v };
+            let rl = libc::rlimit {
+                rlim_cur: v,
+                rlim_max: v,
+            };
             if libc::setrlimit(libc::RLIMIT_AS, &rl) != 0 {
                 fail(spec, Step::RlimitAs, errno());
             }
@@ -515,7 +546,9 @@ unsafe fn parent_is_alive(spec: &ChildSpec) -> bool {
     let mut any = false;
     while i < len && buf[i].is_ascii_digit() {
         any = true;
-        value = value.wrapping_mul(10).wrapping_add((buf[i] - b'0') as libc::pid_t);
+        value = value
+            .wrapping_mul(10)
+            .wrapping_add((buf[i] - b'0') as libc::pid_t);
         i += 1;
     }
     any && value == spec.expected_ppid

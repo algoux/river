@@ -35,15 +35,16 @@ pub fn singleton() -> Result<Arc<CgroupBase>, String> {
 fn init() -> Result<Arc<CgroupBase>, String> {
     // 1. cgroup v2 at the unified mount point.
     let root_controllers = Path::new(CGROUP_ROOT).join("cgroup.controllers");
-    read_trim(&root_controllers).map_err(|_| format!("cgroup v2 is not mounted at {CGROUP_ROOT}"))?;
+    read_trim(&root_controllers)
+        .map_err(|_| format!("cgroup v2 is not mounted at {CGROUP_ROOT}"))?;
 
     // 2. Locate our own cgroup.
     let base = current_cgroup()?;
 
     // 3. It must expose the controllers river needs.
     let controllers = base.join("cgroup.controllers");
-    let available =
-        read_trim(&controllers).map_err(|e| format!("cannot read {}: {e}", controllers.display()))?;
+    let available = read_trim(&controllers)
+        .map_err(|e| format!("cannot read {}: {e}", controllers.display()))?;
     let missing: Vec<&str> = CONTROLLERS
         .iter()
         .copied()
@@ -64,8 +65,19 @@ fn init() -> Result<Arc<CgroupBase>, String> {
     //    to report; the passes catch a child forked by a wrapper during the move.
     let river = base.join("river");
     fs::create_dir(&river)
-        .or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
-        .map_err(|e| format!("cannot create {}: {e} (not delegated to this user)", river.display()))?;
+        .or_else(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|e| {
+            format!(
+                "cannot create {}: {e} (not delegated to this user)",
+                river.display()
+            )
+        })?;
     let river_procs = river.join("cgroup.procs");
     write_file(&river_procs, std::process::id().to_string())?;
     let base_procs = base.join("cgroup.procs");
@@ -82,7 +94,11 @@ fn init() -> Result<Arc<CgroupBase>, String> {
     // 5. Enable the domain controllers below <base>. EACCES/EPERM mean "not delegated";
     //    EBUSY means processes still live in <base> that step 4 could not move.
     let subtree_control = base.join("cgroup.subtree_control");
-    let enabled = CONTROLLERS.iter().map(|c| format!("+{c}")).collect::<Vec<_>>().join(" ");
+    let enabled = CONTROLLERS
+        .iter()
+        .map(|c| format!("+{c}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     fs::write(&subtree_control, enabled).map_err(|e| match e.raw_os_error() {
         Some(libc::EBUSY) => format!(
             "cannot enable controllers in {}: {e}; processes still live in {} ({}) and could not be \
@@ -124,8 +140,12 @@ fn procs_of(dir: &Path) -> String {
 }
 
 fn write_file(path: &Path, data: String) -> Result<(), String> {
-    fs::write(path, data)
-        .map_err(|e| format!("cannot write {}: {e} (not delegated to this user)", path.display()))
+    fs::write(path, data).map_err(|e| {
+        format!(
+            "cannot write {}: {e} (not delegated to this user)",
+            path.display()
+        )
+    })
 }
 
 // ------------------------------------------------------------------ per-run

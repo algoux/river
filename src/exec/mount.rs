@@ -128,10 +128,13 @@ pub unsafe fn mount_setattr(fd: RawFd, attr_set: u64, recursive: bool) -> i32 {
 pub unsafe fn open_tree_clone(path: &CStr, recursive: bool) -> RawFd {
     let flags = OPEN_TREE_CLONE
         | libc::O_CLOEXEC as libc::c_uint
-        | if recursive { AT_RECURSIVE as libc::c_uint } else { 0 };
+        | if recursive {
+            AT_RECURSIVE as libc::c_uint
+        } else {
+            0
+        };
     // SAFETY: plain open_tree(2) with a borrowed path.
-    let r =
-        unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, path.as_ptr(), flags) };
+    let r = unsafe { libc::syscall(libc::SYS_open_tree, libc::AT_FDCWD, path.as_ptr(), flags) };
     if r < 0 {
         // SAFETY: reads the thread-local errno cell.
         -unsafe { *libc::__errno_location() }

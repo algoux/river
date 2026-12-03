@@ -118,7 +118,11 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
     let mut stderr_over = false;
     // One borrow over `input.stdin_bytes` for the whole loop; the field is
     // never mutated afterwards.
-    let mut stdin_rest: &[u8] = if input.stdin.is_some() { &input.stdin_bytes } else { &[] };
+    let mut stdin_rest: &[u8] = if input.stdin.is_some() {
+        &input.stdin_bytes
+    } else {
+        &[]
+    };
     let mut events = epoll::EventVec::with_capacity(8);
 
     let result = loop {
@@ -160,10 +164,7 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
                     let _ = epoll::delete(&epfd, input.pidfd.as_fd());
                 }
                 TOKEN_SYNC => {
-                    let mut msg = SyncMsg {
-                        step: 0,
-                        errno: 0,
-                    };
+                    let mut msg = SyncMsg { step: 0, errno: 0 };
                     let n = read_sync(input.sync.as_raw_fd(), &mut msg);
                     if n == std::mem::size_of::<SyncMsg>() as usize {
                         setup_error = Some((msg.step, msg.errno));
