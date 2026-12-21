@@ -80,10 +80,10 @@ jobs:
       - name: Build wheel and run pytest
         run: |
           uv sync --python 3.12 --extra test
-          uv run maturin build --release --locked -i .venv/bin/python -o dist
-          uv run pip install --force-reinstall dist/*.whl
-          uv run python -c "import river; print(river.doctor())"
-          uv run pytest -x
+          uvx maturin build --release --locked -i .venv/bin/python -o dist
+          uv pip install --python .venv/bin/python --force-reinstall dist/*.whl
+          uv run --no-sync python -c "import river; print(river.doctor())"
+          uv run --no-sync pytest -x
 
       - uses: actions/upload-artifact@v4
         with:
@@ -110,10 +110,10 @@ jobs:
       - name: Build wheel and run pytest
         run: |
           uv sync --python 3.12 --extra test
-          uv run maturin build --release --locked -i .venv/Scripts/python.exe -o dist
-          uv run pip install --force-reinstall dist/*.whl
-          uv run python -c "import river; print(river.doctor())"
-          uv run pytest -x
+          uvx maturin build --release --locked -i .venv/Scripts/python.exe -o dist
+          uv pip install --python .venv/Scripts/python.exe --force-reinstall (Get-Item dist\*.whl)
+          uv run --no-sync python -c "import river; print(river.doctor())"
+          uv run --no-sync pytest -x
 
       - uses: actions/upload-artifact@v4
         with:

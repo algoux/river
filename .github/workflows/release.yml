@@ -42,7 +42,7 @@ jobs:
       - name: Build the macOS wheel
         run: |
           uv sync --python 3.12 --extra test
-          uv run maturin build --release --locked -i .venv/bin/python -o dist
+          uvx maturin build --release --locked -i .venv/bin/python -o dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -60,7 +60,7 @@ jobs:
       - name: Build the Windows wheel
         run: |
           uv sync --python 3.12 --extra test
-          uv run maturin build --release --locked -i .venv/Scripts/python.exe -o dist
+          uvx maturin build --release --locked -i .venv/Scripts/python.exe -o dist
 
       - uses: actions/upload-artifact@v4
         with:
