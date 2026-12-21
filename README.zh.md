@@ -13,11 +13,19 @@ river 是一个 Python 库：把任意程序放进一个以调用方提供的 ro
 
 ## 环境要求
 
+### Linux（生产级沙箱）
+
 - Linux ≥ 6.8，x86_64。
 - systemd，统一 cgroup v2 层级，并且有一棵委派给你的用户的 cgroup 子树。
 - 非特权用户命名空间：`user.max_user_namespaces > 0`；在 Ubuntu ≥ 23.10 上还需要 `kernel.apparmor_restrict_unprivileged_userns = 0`。
 
-`river.doctor()` 会检查每一项要求，把 Landlock ABI 作为提示信息列出，并打印出失败项对应的确切修复方法：
+### Windows 与 macOS（开发 / 测试模式）
+
+- Windows x86_64 或 macOS（Apple Silicon / x86_64），Python ≥ 3.12。
+- 提供与 Linux 完全一致的 Python API、虚拟 `/work` 与 `/tmp` 路径映射以及必需的资源限制（Windows 基于 Win32 Job Object；macOS 基于进程组、`setrlimit` 与 `libproc` 监控），直接运行宿主机可执行文件。
+- **不提供生产级安全隔离**：不包含命名空间、只读 rootfs、seccomp 与 Landlock，仅用于本地开发与测试。
+
+`river.doctor()` 会检查当前平台的每一项要求，并打印出失败项对应的确切修复方法：
 
 ```python
 import river
@@ -115,12 +123,24 @@ with River("/rootfs/python") as river:
 
 ## 开发
 
-仅 Linux。以将来运行 river 的那个非特权用户来构建和测试，并让进程处在被委派的 cgroup 里：
+使用 `uv` 和 `maturin` 构建并测试：
 
 ```sh
 uv sync --extra test && uv run maturin develop
+```
+
+在 **Linux** 上，以将来运行 river 的非特权用户并处在被委派的 cgroup 中运行：
+
+```sh
 systemd-run --user --scope -p Delegate=yes -- .venv/bin/python -c "import river; print(river.doctor())"
 systemd-run --user --scope -p Delegate=yes --setenv=RIVER_TEST_ROOTFS=<rootfs> -- .venv/bin/python -m pytest -x
+```
+
+在 **Windows / macOS** 上无需 cgroup 或容器 rootfs，可直接运行：
+
+```sh
+uv run python -c "import river; print(river.doctor())"
+uv run pytest -x
 ```
 
 代码格式与导入顺序统一交给 ruff：`uv run ruff check . && uv run ruff format .`。

@@ -1,6 +1,6 @@
-# Push a tag (v*) to publish: builds the manylinux wheel and the sdist,
-# attaches them to a GitHub Release and uploads them to PyPI as the
-# `river-sandbox` distribution (`river_sandbox-<version>-...whl`).
+# Push a tag (v*) to publish: builds Linux, macOS, and Windows wheels plus
+# the sdist, attaches them to a GitHub Release, and uploads them to PyPI as
+# the `river-sandbox` distribution (`river_sandbox-<version>-...whl`).
 name: release
 
 on:
@@ -11,15 +11,12 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      # Same command as the README install section: the pyo3/maturin image is
-      # manylinux2014 (glibc 2.17), and -i python3.12 makes the abi3 wheel
-      # carry the cp312 tag that matches requires-python >= 3.12.
-      - name: Build the wheel
+      - name: Build the Linux wheel
         run: >
           docker run --rm -v "$PWD:/io" ghcr.io/pyo3/maturin:latest
           build --release --locked -i python3.12 -o /io/dist
@@ -31,21 +28,57 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: river-sandbox-dist
+          name: river-sandbox-linux
           path: dist/*
           if-no-files-found: error
 
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build the macOS wheel
+        run: |
+          uv sync --python 3.12 --extra test
+          uv run maturin build --release --locked -i .venv/bin/python -o dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-macos
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build the Windows wheel
+        run: |
+          uv sync --python 3.12 --extra test
+          uv run maturin build --release --locked -i .venv/Scripts/python.exe -o dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-windows
+          path: dist/*.whl
+          if-no-files-found: error
+
   github-release:
-    needs: build
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
-      # gh needs the repository (and the tag) to create the release.
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: river-sandbox-dist
+          pattern: river-sandbox-*
           path: dist
+          merge-multiple: true
 
       - name: Create the release with the artifacts attached
         env:
@@ -53,20 +86,17 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
 
   publish-pypi:
-    needs: build
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: river-sandbox-dist
+          pattern: river-sandbox-*
           path: dist
+          merge-multiple: true
 
-      # The token is the account-wide API token from the PyPI account settings;
-      # keep it a repository secret (Settings -> Secrets and variables ->
-      # Actions -> PYPI_API_TOKEN).
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
-          # A re-run of the same tag must not fail on the files already there.
           skip-existing: true

@@ -173,7 +173,15 @@ impl River {
         if executable.is_empty() {
             return Err(PyValueError::new_err("executable must not be empty"));
         }
-        if !executable.contains('/') && !envs.contains_key("PATH") {
+        #[cfg(windows)]
+        let executable_has_sep = executable.contains('/') || executable.contains('\\');
+        #[cfg(not(windows))]
+        let executable_has_sep = executable.contains('/');
+        #[cfg(windows)]
+        let has_path_env = envs.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+        #[cfg(not(windows))]
+        let has_path_env = envs.contains_key("PATH");
+        if !executable_has_sep && !has_path_env {
             return Err(PyValueError::new_err(
                 "executable without '/' requires envs['PATH'] so the sandbox can find it",
             ));
@@ -188,10 +196,10 @@ impl River {
         };
         // Keys normalize strictly below /work.
         for (key, _) in &copy_in {
-            exec::io::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
+            exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
         }
         for (key, _) in &copy_out {
-            exec::io::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
+            exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
         }
 
         // From here the limits reach the run cgroup
@@ -499,5 +507,12 @@ impl ExecResult {
 /// through, as `(name, number)`. Not part of the public API.
 #[pyfunction]
 pub fn _seccomp_table() -> Vec<(String, i64)> {
-    exec::seccomp::table()
+    #[cfg(target_os = "linux")]
+    {
+        exec::seccomp::table()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
 }

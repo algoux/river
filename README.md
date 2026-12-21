@@ -19,14 +19,26 @@ The API section below is the complete surface, in one page.
 
 ## Requirements
 
+### Linux (production sandbox)
+
 - Linux ≥ 6.8, x86_64.
 - systemd with the unified cgroup v2 hierarchy, and a cgroup subtree delegated
   to your user.
 - Unprivileged user namespaces: `user.max_user_namespaces > 0`, and on Ubuntu
   ≥ 23.10 also `kernel.apparmor_restrict_unprivileged_userns = 0`.
 
-`river.doctor()` checks every requirement, reports the Landlock ABI as an
-informational item, and prints the exact fix for whatever fails:
+### Windows & macOS (development / testing mode)
+
+- Windows x86_64 or macOS (Apple Silicon / x86_64), Python ≥ 3.12.
+- Runs host executables directly with the same Python API, virtual `/work` and
+  `/tmp` path mapping, and resource limits (Win32 Job Objects on Windows;
+  process groups, `setrlimit`, and `libproc` monitoring on macOS).
+- **Not production-isolated**: there are no namespaces, read-only rootfs,
+  seccomp, or Landlock on Windows/macOS. Use this mode for local development
+  and testing only.
+
+`river.doctor()` checks every requirement for the current platform and prints
+the exact fix for whatever fails:
 
 ```python
 import river
@@ -161,13 +173,24 @@ Landlock blocks writes outside the writable mounts.
 
 ## Development
 
-Linux only. Build and test as the unprivileged user that will run river, with
-the process inside a delegated cgroup:
+Build and test with `uv` and `maturin`:
 
 ```sh
 uv sync --extra test && uv run maturin develop
+```
+
+On **Linux**, run as the unprivileged user inside a delegated cgroup:
+
+```sh
 systemd-run --user --scope -p Delegate=yes -- .venv/bin/python -c "import river; print(river.doctor())"
 systemd-run --user --scope -p Delegate=yes --setenv=RIVER_TEST_ROOTFS=<rootfs> -- .venv/bin/python -m pytest -x
+```
+
+On **Windows / macOS**, no cgroup or rootfs image is needed:
+
+```sh
+uv run python -c "import river; print(river.doctor())"
+uv run pytest -x
 ```
 
 Formatting and import order are ruff's job: `uv run ruff check . && uv run ruff format .`.

@@ -163,6 +163,7 @@ dependencies = [
  "pyo3",
  "rustix",
  "seccompiler",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

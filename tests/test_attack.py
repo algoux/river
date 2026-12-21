@@ -15,12 +15,13 @@ import os
 
 import pytest
 
-from conftest import delegated
+from conftest import IS_LINUX, delegated
 from river import CopyOutError
 from river._river import _seccomp_table
 
 pytestmark = [
     pytest.mark.attack,
+    pytest.mark.skipif(not IS_LINUX, reason="security isolation is Linux-only"),
     pytest.mark.skipif(
         not delegated(),
         reason="not in a delegated cgroup; run under systemd-run --user --scope -p Delegate=yes",

@@ -1,7 +1,7 @@
-# Build the manylinux wheel on every code push to master. Tests are deliberately
-# NOT run here: the suite needs a delegated cgroup and a docker-exported
-# rootfs, which the hosted runners cannot provide; verification runs on the
-# development machines instead.
+# Build wheels for Linux, macOS, and Windows on every push to master.
+# Linux integration tests require a delegated cgroup and docker-exported rootfs
+# (run on development machines); macOS and Windows run the full non-Linux pytest
+# suite directly on the hosted runners.
 name: wheels
 
 on:
@@ -58,5 +58,65 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: river-sandbox-manylinux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Rust clippy and unit tests
+        run: |
+          cargo clippy --lib --tests -- -D warnings
+          cargo test --lib
+
+      - name: Build wheel and run pytest
+        run: |
+          uv sync --python 3.12 --extra test
+          uv run maturin build --release --locked -i .venv/bin/python -o dist
+          uv run pip install --force-reinstall dist/*.whl
+          uv run python -c "import river; print(river.doctor())"
+          uv run pytest -x
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-macos-arm64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Rust clippy and unit tests
+        run: |
+          cargo clippy --lib --tests -- -D warnings
+          cargo test --lib
+
+      - name: Build wheel and run pytest
+        run: |
+          uv sync --python 3.12 --extra test
+          uv run maturin build --release --locked -i .venv/Scripts/python.exe -o dist
+          uv run pip install --force-reinstall dist/*.whl
+          uv run python -c "import river; print(river.doctor())"
+          uv run pytest -x
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-windows-x86_64
           path: dist/*.whl
           if-no-files-found: error

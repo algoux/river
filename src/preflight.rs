@@ -5,9 +5,11 @@
 //! only place that maps checks to exceptions.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -18,19 +20,25 @@ use pyo3::types::PyDict;
 use crate::api::{
     CgroupNotDelegatedError, KernelTooOldError, RiverError, RootfsError, UserNamespaceDeniedError,
 };
+#[cfg(target_os = "linux")]
 use crate::cgroup;
 
 /// `(name, ok, detail, remediation)` — one row of a doctor report.
 pub type Check = (String, bool, String, Option<String>);
 
-/// Minimum kernel version.
+#[cfg(target_os = "linux")]
 const MIN_KERNEL: (u32, u32) = (6, 8);
-
+#[cfg(target_os = "linux")]
 const KERNEL_FIX: &str = "run river on Linux 6.8 or newer";
+#[cfg(target_os = "linux")]
 const USERNS_FIX: &str = "allow unprivileged user namespaces: `sysctl -w user.max_user_namespaces=15000` and, on Ubuntu 23.10+, `sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`";
+#[cfg(target_os = "linux")]
 const CGROUP_FIX: &str = "start the program inside a delegated cgroup, e.g. `systemd-run --user --scope -p Delegate=yes python app.py`, or in a user service with Delegate=yes";
+#[cfg(target_os = "linux")]
 const WORKDIR_FIX: &str =
     "point XDG_RUNTIME_DIR at a writable tmpfs directory, or make /dev/shm writable";
+#[cfg(not(target_os = "linux"))]
+const WORKDIR_FIX: &str = "ensure the system temporary directory is writable";
 
 /// Runs every preflight check. With `raise_on_fail` the first failed check raises
 /// the very exception `River()` would raise; otherwise the full report is returned.
@@ -48,6 +56,7 @@ pub fn check_all() -> PyResult<()> {
     run_doctor_checks(true).map(|_| ())
 }
 
+#[cfg(target_os = "linux")]
 fn all_checks() -> Vec<Check> {
     vec![
         check_platform(),
@@ -58,6 +67,21 @@ fn all_checks() -> Vec<Check> {
         check_cgroup(),
         check_workdir(),
         check_landlock_abi(),
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn all_checks() -> Vec<Check> {
+    vec![check_platform(), check_mode(), check_workdir()]
+}
+
+#[cfg(windows)]
+fn all_checks() -> Vec<Check> {
+    vec![
+        check_platform(),
+        check_mode(),
+        check_job_object(),
+        check_workdir(),
     ]
 }
 
@@ -84,36 +108,42 @@ fn fail(name: &str, detail: String, fix: &str) -> Check {
     (name.to_string(), false, detail, Some(fix.to_string()))
 }
 
+#[cfg(target_os = "linux")]
 fn read_trim(path: &str) -> io::Result<String> {
     fs::read_to_string(path).map(|s| s.trim().to_string())
 }
 
 // ---------------------------------------------------------------- platform
 
+#[cfg(unix)]
 struct Uname {
     sysname: String,
+    #[cfg(target_os = "linux")]
     release: String,
     machine: String,
 }
 
+#[cfg(unix)]
 fn uname() -> Uname {
     // SAFETY: `utsname` is a plain struct of char arrays; uname(2) only writes into it.
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     // SAFETY: as above; the return value merely reports libc's own success.
     unsafe { libc::uname(&mut u) };
     let field = |c: &[libc::c_char]| {
-        // SAFETY: uname(2) NUL-terminates every field of the 65-byte arrays.
+        // SAFETY: uname(2) NUL-terminates every field.
         unsafe { CStr::from_ptr(c.as_ptr()) }
             .to_string_lossy()
             .into_owned()
     };
     Uname {
         sysname: field(&u.sysname),
+        #[cfg(target_os = "linux")]
         release: field(&u.release),
         machine: field(&u.machine),
     }
 }
 
+#[cfg(unix)]
 fn check_platform() -> Check {
     let u = uname();
     ok(
@@ -122,8 +152,56 @@ fn check_platform() -> Check {
     )
 }
 
-// ------------------------------------------------------------------ kernel
+#[cfg(windows)]
+fn check_platform() -> Check {
+    ok("platform", format!("Windows ({})", std::env::consts::ARCH))
+}
 
+#[cfg(target_os = "macos")]
+fn check_mode() -> Check {
+    ok(
+        "mode",
+        "development/testing mode on macOS (no OS sandbox isolation; host process execution with resource limits)"
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn check_mode() -> Check {
+    ok(
+        "mode",
+        "development/testing mode on Windows (no OS sandbox isolation; host process execution with Win32 Job Object limits)"
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn check_job_object() -> Check {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+
+    // SAFETY: Creating and immediately closing an anonymous Win32 Job Object.
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        fail(
+            "job_object",
+            format!("CreateJobObjectW failed: {}", io::Error::last_os_error()),
+            "ensure Win32 Job Objects are permitted in this environment",
+        )
+    } else {
+        // SAFETY: `handle` is a valid job handle just created above.
+        unsafe { CloseHandle(handle) };
+        ok(
+            "job_object",
+            "Win32 Job Objects available (memory, CPU, active process limits, and tree kill)"
+                .to_string(),
+        )
+    }
+}
+
+// ------------------------------------------------------------------ kernel (Linux)
+
+#[cfg(target_os = "linux")]
 fn check_kernel() -> Check {
     let u = uname();
     let min = format!("{}.{}", MIN_KERNEL.0, MIN_KERNEL.1);
@@ -142,14 +220,16 @@ fn check_kernel() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// `6.18.58.1-microsoft-standard-WSL2` → `(6, 18)`.
 fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
     let mut parts = release.split('-').next()?.split('.');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
-// ------------------------------------------------------- user namespaces
+// ------------------------------------------------------- user namespaces (Linux)
 
+#[cfg(target_os = "linux")]
 fn check_userns_limit() -> Check {
     let path = "/proc/sys/user/max_user_namespaces";
     match read_trim(path) {
@@ -166,6 +246,7 @@ fn check_userns_limit() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_apparmor() -> Check {
     let path = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
     match read_trim(path) {
@@ -193,6 +274,7 @@ fn check_apparmor() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_userns_probe() -> Check {
     static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
     match PROBE.get_or_init(probe_userns) {
@@ -204,9 +286,7 @@ fn check_userns_probe() -> Check {
     }
 }
 
-/// Forks a throwaway child that only calls `unshare(CLONE_NEWUSER)` and exits
-/// with the errno. The child never touches the interpreter, so no Python fork
-/// hooks are needed.
+#[cfg(target_os = "linux")]
 fn probe_userns() -> Result<(), String> {
     // SAFETY: see above; the parent just waits.
     let pid = unsafe { libc::fork() };
@@ -252,8 +332,9 @@ fn probe_userns() -> Result<(), String> {
     }
 }
 
-// ------------------------------------------------------------------ cgroup
+// ------------------------------------------------------------------ cgroup (Linux)
 
+#[cfg(target_os = "linux")]
 fn check_cgroup() -> Check {
     match cgroup::singleton() {
         Ok(base) => ok(
@@ -290,9 +371,8 @@ pub fn cached_workdir_base() -> Result<&'static Path, String> {
     }
 }
 
-/// Where sandbox `/work` directories live: `$XDG_RUNTIME_DIR/river`, otherwise
-/// `/dev/shm/river-<uid>`. Created with mode 0700 and verified
-/// to be owned by the current user.
+/// Where sandbox `/work` directories live.
+#[cfg(target_os = "linux")]
 pub fn workdir_base() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
@@ -300,9 +380,22 @@ pub fn workdir_base() -> Result<PathBuf, String> {
         .filter(|p| p.is_absolute() && p.is_dir())
         .map(|p| p.join("river"))
         .unwrap_or_else(|| PathBuf::from(format!("/dev/shm/river-{}", euid())));
+    ensure_unix_workdir_base(&base)?;
+    Ok(base)
+}
+
+#[cfg(target_os = "macos")]
+pub fn workdir_base() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir().join(format!("river-{}", euid()));
+    ensure_unix_workdir_base(&base)?;
+    Ok(base)
+}
+
+#[cfg(unix)]
+fn ensure_unix_workdir_base(base: &Path) -> Result<(), String> {
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(&base)
+        .create(base)
         .or_else(|e| {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 Ok(())
@@ -311,7 +404,7 @@ pub fn workdir_base() -> Result<PathBuf, String> {
             }
         })
         .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
-    let meta = fs::metadata(&base).map_err(|e| format!("cannot stat {}: {e}", base.display()))?;
+    let meta = fs::metadata(base).map_err(|e| format!("cannot stat {}: {e}", base.display()))?;
     if meta.uid() != euid() {
         return Err(format!(
             "{} is owned by uid {}, not by the current user",
@@ -319,18 +412,27 @@ pub fn workdir_base() -> Result<PathBuf, String> {
             meta.uid()
         ));
     }
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700))
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("cannot chmod 0700 {}: {e}", base.display()))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn workdir_base() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir().join("river");
+    fs::create_dir_all(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
     Ok(base)
 }
 
+#[cfg(unix)]
 fn euid() -> u32 {
     // SAFETY: geteuid(2) has no preconditions.
     unsafe { libc::geteuid() }
 }
 
-// ---------------------------------------------------------------- landlock
+// ---------------------------------------------------------------- landlock (Linux)
 
+#[cfg(target_os = "linux")]
 fn check_landlock_abi() -> Check {
     // Informational only: a kernel without Landlock just runs without the
     // filesystem hardening layer.
@@ -347,8 +449,7 @@ fn check_landlock_abi() -> Check {
 
 // ------------------------------------------------------------------ rootfs
 
-/// Directories and regular files river needs as mount points inside the rootfs
-/// Missing ones are always created; existing ones untouched.
+#[cfg(target_os = "linux")]
 const MOUNT_DIRS: [&str; 7] = [
     "proc",
     "sys",
@@ -358,6 +459,7 @@ const MOUNT_DIRS: [&str; 7] = [
     "tmp",
     "work",
 ];
+#[cfg(target_os = "linux")]
 const MOUNT_FILES: [&str; 6] = [
     "dev/null",
     "dev/zero",
@@ -374,21 +476,44 @@ pub struct RootfsInfo {
     pub envs: Option<HashMap<String, String>>,
 }
 
+/// Strips Windows' `\\?\` verbatim prefix from normal drive paths so
+/// `River.rootfs` matches Python's `str(Path(rootfs).resolve())`.
+#[cfg(windows)]
+fn normalize_canonical(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn normalize_canonical(path: PathBuf) -> PathBuf {
+    path
+}
+
 /// The rootfs half of the preflight (`River()` only: `doctor()` has no rootfs).
 pub fn check_rootfs(py: Python<'_>, rootfs: &Path) -> PyResult<RootfsInfo> {
-    let path = fs::canonicalize(rootfs)
-        .map_err(|e| RootfsError::new_err(format!("rootfs {}: {e}", rootfs.display())))?;
+    let path = normalize_canonical(
+        fs::canonicalize(rootfs)
+            .map_err(|e| RootfsError::new_err(format!("rootfs {}: {e}", rootfs.display())))?,
+    );
     if !path.is_dir() {
         return Err(RootfsError::new_err(format!(
             "rootfs {} is not a directory",
             path.display()
         )));
     }
-    for dir in MOUNT_DIRS {
-        ensure_mount_point(&path, dir, true)?;
-    }
-    for file in MOUNT_FILES {
-        ensure_mount_point(&path, file, false)?;
+    #[cfg(target_os = "linux")]
+    {
+        for dir in MOUNT_DIRS {
+            ensure_mount_point(&path, dir, true)?;
+        }
+        for file in MOUNT_FILES {
+            ensure_mount_point(&path, file, false)?;
+        }
     }
     let meta = path.join("meta.json");
     let envs = match fs::read_to_string(&meta) {
@@ -399,6 +524,7 @@ pub fn check_rootfs(py: Python<'_>, rootfs: &Path) -> PyResult<RootfsInfo> {
     Ok(RootfsInfo { path, envs })
 }
 
+#[cfg(target_os = "linux")]
 fn ensure_mount_point(rootfs: &Path, rel: &str, is_dir: bool) -> PyResult<()> {
     let path = rootfs.join(rel);
     match fs::symlink_metadata(&path) {

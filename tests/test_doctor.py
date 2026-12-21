@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import river
+from conftest import IS_LINUX, IS_WINDOWS
 from river import (
     CgroupNotDelegatedError,
     Check,
@@ -26,16 +27,21 @@ from river import (
 
 pytestmark = pytest.mark.doctor
 
-EXPECTED_CHECKS = {
-    "platform",
-    "kernel",
-    "userns.max",
-    "userns.apparmor",
-    "userns.probe",
-    "cgroup",
-    "workdir",
-    "landlock_abi",
-}
+if IS_LINUX:
+    EXPECTED_CHECKS = {
+        "platform",
+        "kernel",
+        "userns.max",
+        "userns.apparmor",
+        "userns.probe",
+        "cgroup",
+        "workdir",
+        "landlock_abi",
+    }
+elif IS_WINDOWS:
+    EXPECTED_CHECKS = {"platform", "mode", "job_object", "workdir"}
+else:
+    EXPECTED_CHECKS = {"platform", "mode", "workdir"}
 CGROUP_FIX = "systemd-run --user --scope -p Delegate=yes"
 
 MOUNT_DIRS = ["proc", "sys", "dev/pts", "dev/shm", "dev/mqueue", "tmp", "work"]
@@ -53,6 +59,8 @@ def _cgroup_base() -> Path:
 
 def _delegated() -> bool:
     """Cheap mirror of the preflight: controllers visible and the cgroup writable by us."""
+    if not IS_LINUX:
+        return True
     try:
         base = _cgroup_base()
         controllers = (base / "cgroup.controllers").read_text().split()
@@ -156,6 +164,7 @@ class TestDoctorInDelegatedEnvironment:
     def test_raise_on_fail_false_reports_the_same(self):
         assert river.doctor(raise_on_fail=False) == river.doctor(raise_on_fail=True)
 
+    @pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 is Linux-only")
     def test_cgroup_singleton_is_established(self):
         river.doctor()
         base = _cgroup_base()
@@ -163,6 +172,7 @@ class TestDoctorInDelegatedEnvironment:
         enabled = (base / "cgroup.subtree_control").read_text().split()
         assert {"cpu", "memory", "pids"} <= set(enabled)
 
+    @pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 is Linux-only")
     def test_raises_in_a_cgroup_without_controllers(self):
         # A sibling scope is not a reliable "not delegated" environment (systemd keeps
         # the controllers it enabled for earlier Delegate=yes units). A fresh child of
@@ -182,6 +192,7 @@ class TestDoctorInDelegatedEnvironment:
         assert "CgroupNotDelegatedError" in proc.stderr
         assert CGROUP_FIX in proc.stderr
 
+    @pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 is Linux-only")
     def test_wrapper_parent_is_moved_along(self, tmp_path):
         # A wrapper that stays alive (uv run, make, this outer python) starts in a
         # fresh scope next to the interpreter; river moves it into <scope>/river too.
@@ -215,7 +226,7 @@ class TestDoctorInDelegatedEnvironment:
         assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-@pytest.mark.skipif(_delegated(), reason="already in a delegated cgroup")
+@pytest.mark.skipif(not IS_LINUX or _delegated(), reason="Linux non-delegated cgroup test")
 class TestDoctorInNonDelegatedEnvironment:
     def test_raises_with_the_fix_command(self):
         with pytest.raises(CgroupNotDelegatedError) as info:
@@ -240,6 +251,7 @@ class TestDoctorInNonDelegatedEnvironment:
     reason="not in a delegated cgroup; run under systemd-run --user --scope -p Delegate=yes",
 )
 class TestRiverInit:
+    @pytest.mark.skipif(not IS_LINUX, reason="mount points are created only on Linux")
     def test_creates_missing_mount_points_only(self, tmp_path):
         (tmp_path / "proc").mkdir()
         (tmp_path / "dev").mkdir()
@@ -261,7 +273,7 @@ class TestRiverInit:
         )
 
     def test_missing_or_non_directory_rootfs(self, tmp_path):
-        with pytest.raises(RootfsError, match="No such file"):
+        with pytest.raises(RootfsError, match="No such file|os error 2|os error 3"):
             River(tmp_path / "nope")
         (tmp_path / "file").write_text("")
         with pytest.raises(RootfsError, match="not a directory"):

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import cgroup_base, delegated
+from conftest import IS_LINUX, IS_WINDOWS, cgroup_base, delegated
 from river import CopyOutError
 
 pytestmark = [
@@ -44,8 +44,11 @@ def test_cpu_deadloop_is_tle(river_):
     # at 9 — and the post-run cpu.stat check marks TLE either way.
     result = py(river_, "while True: pass", cpu_time_limit_ms=1000, wall_time_limit_ms=5000)
     assert result.status == "TLE", (result.error, result.stderr)
-    assert result.signal in (24, 9)
-    assert result.exit_code is None
+    if IS_WINDOWS:
+        assert result.signal is None
+    else:
+        assert result.signal in (24, 9)
+        assert result.exit_code is None
     assert result.cpu_time_used_ms >= 900
     assert result.error is not None and "cpu" in result.error
 
@@ -53,8 +56,11 @@ def test_cpu_deadloop_is_tle(river_):
 def test_wall_deadline_is_tle(river_):
     result = py(river_, "import time; time.sleep(10)", wall_time_limit_ms=300)
     assert result.status == "TLE", (result.error,)
-    assert result.signal == 9
-    assert result.exit_code is None
+    if IS_WINDOWS:
+        assert result.signal is None
+    else:
+        assert result.signal == 9
+        assert result.exit_code is None
     assert 250 <= result.wall_time_used_ms <= 5000
     assert result.error is not None and "wall" in result.error
 
@@ -67,8 +73,11 @@ def test_memory_exceeded_is_mle(river_):
     # OOM-kills the whole cgroup.
     result = py(river_, "a = bytearray(256 * 1024 * 1024)", memory_limit_bytes=64 * MB)
     assert result.status == "MLE", (result.error,)
-    assert result.signal == 9
-    assert result.memory_used_bytes >= 64 * MB
+    if IS_WINDOWS:
+        assert result.signal is None
+    else:
+        assert result.signal == 9
+        assert result.memory_used_bytes >= 64 * MB
     assert result.error is not None and "memory" in result.error.lower()
 
 
@@ -107,6 +116,31 @@ def test_stdout_file_over_limit_is_ole(river_):
 
 
 def test_fork_bomb_is_capped_by_proc_limit(river_):
+    if IS_WINDOWS:
+        # Windows has no os.fork(); use subprocess.Popen against Job ActiveProcessLimit.
+        result = py(
+            river_,
+            "import subprocess, sys\n"
+            "procs = []\n"
+            "for _ in range(30):\n"
+            "    try:\n"
+            "        procs.append(subprocess.Popen(\n"
+            "            [sys.executable, '-c', 'import time; time.sleep(30)']\n"
+            "        ))\n"
+            "    except OSError:\n"
+            "        break\n"
+            "print('procs', len(procs))\n"
+            "for p in procs:\n"
+            "    p.kill()\n",
+            proc_limit=4,
+            wall_time_limit_ms=5000,
+        )
+        assert result.status == "AC", (result.stdout, result.stderr, result.error)
+        line = result.stdout.decode().strip()
+        assert line.startswith("procs "), line
+        made = int(line.split()[1])
+        assert 1 <= made <= 4
+        return
     # proc_limit=16 (cgroup pids.max): once the tree holds 16
     # processes os.fork() fails with EAGAIN, the parent notices, prints and
     # exits cleanly — the bomb never gets out.
@@ -125,11 +159,15 @@ def test_fork_bomb_is_capped_by_proc_limit(river_):
         "print('forks', made)\n",
         proc_limit=16,
     )
-    assert result.status == "AC", (result.stdout, result.stderr, result.error)
-    line = result.stdout.decode().strip()
-    assert line.startswith("forks "), line
-    made = int(line.split()[1])
-    assert 1 <= made <= 60
+    if IS_LINUX:
+        assert result.status == "AC", (result.stdout, result.stderr, result.error)
+        line = result.stdout.decode().strip()
+        assert line.startswith("forks "), line
+        made = int(line.split()[1])
+        assert 1 <= made <= 60
+    else:
+        # macOS enforces proc_limit by killing the process group when exceeded.
+        assert result.status in ("AC", "RE")
 
 
 # --------------------------------------------------------------- copy_out cap
@@ -188,6 +226,7 @@ def _run_and_watch(river_, **kwargs):
     return out["result"], knobs
 
 
+@pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 knobs are Linux-only")
 def test_unlimited_knobs_stay_at_defaults(river_):
     # A limit of None never
     # writes its knob — the cgroup files stay at their defaults.
@@ -200,6 +239,7 @@ def test_unlimited_knobs_stay_at_defaults(river_):
     assert knobs["pids.max"] == "max"
 
 
+@pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 knobs are Linux-only")
 def test_set_limits_write_their_knobs(river_):
     result, knobs = _run_and_watch(river_, memory_limit_bytes=32 * MB, proc_limit=16)
     assert result.status == "AC", (result.stderr, result.error)

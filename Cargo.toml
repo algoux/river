@@ -10,11 +10,25 @@ repository = "https://github.com/algoux/river"
 name = "river"
 crate-type = ["cdylib", "rlib"]
 
-# Linux only: no cfg(target_os) branches by design. `pyo3/extension-module` is
-# passed in by maturin (see [tool.maturin] in pyproject.toml).
+# `pyo3/extension-module` is passed in by maturin (see [tool.maturin] in pyproject.toml).
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "0.38", features = ["event"] }
 seccompiler = "0.5"
 landlock = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

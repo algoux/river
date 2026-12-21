@@ -1,0 +1,746 @@
+//! Linux parent-side orchestration of one `River.exec()`.
+//!
+//! Everything here runs with the GIL released; failures are plain Rust
+//! values and `api.rs` turns them into Python exceptions.
+
+use std::ffi::CString;
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use seccompiler::BpfProgram;
+
+use crate::cgroup;
+use crate::preflight;
+
+use super::common::{self, DirCleanup, ExecFailure, ExecParams, Outcome, debug_enabled, log};
+use super::{child, idmap, io, landlock, seccomp, supervise};
+
+/// Step names, in the order the child executes them. The
+/// `child.*` names travel to `ExecSetupError` messages; `parent.*` steps
+/// mark orchestration failures around the clone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Step {
+    Pdeathsig = 0,
+    Idmap = 1,
+    MountPrivate = 2,
+    /// `bind_root` + `root_attr`, merged: the read-only root
+    /// bind is one detached-clone-attr-attach dance (see child.rs).
+    MountBindRoot = 3,
+    MountProc = 4,
+    MountDevpts = 5,
+    MountShm = 6,
+    MountMqueue = 7,
+    MountTmp = 8,
+    MountDev = 9,
+    MountWork = 10,
+    MountSys = 11,
+    MountPivot = 12,
+    NetLo = 13,
+    RlimitCpu = 14,
+    RlimitFsize = 15,
+    RlimitNofile = 16,
+    RlimitStack = 17,
+    RlimitAs = 18,
+    Caps = 19,
+    Nnp = 20,
+    Landlock = 21,
+    Seccomp = 22,
+    Chdir = 23,
+    Stdio = 24,
+    CloseFds = 25,
+    Execve = 26,
+}
+
+impl Step {
+    pub fn from_raw(value: u32) -> Option<Step> {
+        Some(match value {
+            0 => Step::Pdeathsig,
+            1 => Step::Idmap,
+            2 => Step::MountPrivate,
+            3 => Step::MountBindRoot,
+            4 => Step::MountProc,
+            5 => Step::MountDevpts,
+            6 => Step::MountShm,
+            7 => Step::MountMqueue,
+            8 => Step::MountTmp,
+            9 => Step::MountDev,
+            10 => Step::MountWork,
+            11 => Step::MountSys,
+            12 => Step::MountPivot,
+            13 => Step::NetLo,
+            14 => Step::RlimitCpu,
+            15 => Step::RlimitFsize,
+            16 => Step::RlimitNofile,
+            17 => Step::RlimitStack,
+            18 => Step::RlimitAs,
+            19 => Step::Caps,
+            20 => Step::Nnp,
+            21 => Step::Landlock,
+            22 => Step::Seccomp,
+            23 => Step::Chdir,
+            24 => Step::Stdio,
+            25 => Step::CloseFds,
+            26 => Step::Execve,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Pdeathsig => "child.pdeathsig",
+            Step::Idmap => "child.idmap",
+            Step::MountPrivate => "child.mount.private",
+            Step::MountBindRoot => "child.mount.bind_root",
+            Step::MountProc => "child.mount.proc",
+            Step::MountDevpts => "child.mount.devpts",
+            Step::MountShm => "child.mount.shm",
+            Step::MountMqueue => "child.mount.mqueue",
+            Step::MountTmp => "child.mount.tmp",
+            Step::MountDev => "child.mount.dev",
+            Step::MountWork => "child.mount.work",
+            Step::MountSys => "child.mount.sys",
+            Step::MountPivot => "child.mount.pivot",
+            Step::NetLo => "child.net.lo",
+            Step::RlimitCpu => "child.rlimit.cpu",
+            Step::RlimitFsize => "child.rlimit.fsize",
+            Step::RlimitNofile => "child.rlimit.nofile",
+            Step::RlimitStack => "child.rlimit.stack",
+            Step::RlimitAs => "child.rlimit.as",
+            Step::Caps => "child.caps",
+            Step::Nnp => "child.nnp",
+            Step::Landlock => "child.landlock",
+            Step::Seccomp => "child.seccomp",
+            Step::Chdir => "child.chdir",
+            Step::Stdio => "child.stdio",
+            Step::CloseFds => "child.close_fds",
+            Step::Execve => "child.execve",
+        }
+    }
+}
+
+/// One 8-byte packet on the sync socket: the step that failed plus the
+/// errno. `SOCK_SEQPACKET` keeps it a single message.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SyncMsg {
+    pub step: u32,
+    pub errno: i32,
+}
+
+/// Child-side rlimits, precomputed in the parent: CPU is
+/// soft=`ceil(ms/1000)` with hard=soft+1 (SIGXCPU, then SIGKILL), every
+/// other touched limit is soft=hard. `None` = leave the resource alone.
+#[derive(Default)]
+pub struct RlimitSpec {
+    pub cpu: Option<(libc::rlim_t, libc::rlim_t)>,
+    /// `max(stdout_limit, stderr_limit)` over the streams bound to files —
+    /// the kernel backstop for file OLE and the /work fill guard.
+    pub fsize: Option<libc::rlim_t>,
+    pub nofile: Option<libc::rlim_t>,
+    pub stack: Option<libc::rlim_t>,
+    pub as_bytes: Option<libc::rlim_t>,
+}
+
+/// The whole pre-serialized child state: strings are
+/// `CString`s, argv/envp pointer arrays are pre-built (heap addresses stay
+/// valid in the clone's COW copy), fds are inherited raw numbers.
+pub struct ChildSpec {
+    pub expected_ppid: i32,
+    pub debug: bool,
+    pub idmap: idmap::Idmap,
+    pub rootfs_path: CString,
+    pub work_src: CString,
+    #[allow(dead_code)]
+    pub argv: Vec<CString>,
+    pub argv_ptrs: Vec<*const libc::c_char>,
+    #[allow(dead_code)]
+    pub envp: Vec<CString>,
+    pub envp_ptrs: Vec<*const libc::c_char>,
+    pub exec_candidates: Vec<CString>,
+    pub cwd: CString,
+    pub stdin_file: Option<CString>,
+    pub stdout_file: Option<CString>,
+    pub stderr_file: Option<CString>,
+    pub stdin_pipe_r: RawFd,
+    pub stdout_pipe_w: RawFd,
+    pub stderr_pipe_w: RawFd,
+    pub seccomp_programs: &'static [BpfProgram],
+    pub landlock_masks: Option<landlock::Masks>,
+    pub rlimits: RlimitSpec,
+    pub sync_fd: RawFd,
+}
+
+/// `struct clone_args`, hand-declared: libc 0.2 has no gnu binding for
+/// clone3/clone_args, so this goes through `libc::syscall`.
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+}
+const _: () = assert!(std::mem::size_of::<CloneArgs>() == 64);
+
+/// Executes one run end to end on Linux. The GIL must be released.
+pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
+    let debug = debug_enabled();
+    let hardening_off =
+        std::env::var_os("RIVER_HARDENING").is_some_and(|v| v == std::ffi::OsStr::new("off"));
+    log(
+        debug,
+        &format!(
+            "exec starting: executable={:?} cwd={:?}",
+            p.executable, p.cwd
+        ),
+    );
+
+    // 2. The run cgroup.
+    let run_knobs = cgroup::RunKnobs {
+        memory_limit_bytes: p.memory_limit_bytes,
+        proc_limit: p.proc_limit,
+    };
+    let run_cg =
+        std::sync::Arc::new(cgroup::RunCgroup::create(&run_knobs).map_err(ExecFailure::Host)?);
+    log(
+        debug,
+        &format!("run cgroup ready: {}", run_cg.path().display()),
+    );
+
+    // 3. The host work directory and copy_in.
+    let base = preflight::cached_workdir_base().map_err(ExecFailure::Host)?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let work_dir = base
+        .join(std::process::id().to_string())
+        .join(SEQ.fetch_add(1, Ordering::Relaxed).to_string());
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| ExecFailure::Host(format!("cannot create {}: {e}", work_dir.display())))?;
+    let _work_cleanup = DirCleanup(work_dir.clone());
+    io::write_copy_in(&work_dir, &p.cwd, &p.copy_in).map_err(ExecFailure::Rootfs)?;
+    let work_fd = io::open_work_dir(&work_dir)
+        .map_err(|e| ExecFailure::Host(format!("cannot open {}: {e}", work_dir.display())))?;
+    log(debug, &format!("work dir ready: {}", work_dir.display()));
+
+    // 4. Hardening artifacts.
+    let seccomp_programs: &'static [BpfProgram] = if hardening_off {
+        &[]
+    } else {
+        let programs = seccomp::cached_programs().map_err(ExecFailure::Host)?;
+        if debug {
+            let sizes: Vec<String> = programs.iter().map(|p| p.len().to_string()).collect();
+            log(
+                debug,
+                &format!("seccomp programs ({} instructions)", sizes.join(" + ")),
+            );
+        }
+        programs
+    };
+    let landlock_masks = if hardening_off {
+        None
+    } else {
+        let masks = landlock::cached_masks();
+        if masks.is_none() {
+            log(
+                debug,
+                "Landlock is unavailable (ABI 0 or ENOSYS); the filesystem hardening layer is disabled",
+            );
+        }
+        masks
+    };
+
+    // 5. File descriptors: the sync socket and the stdio pipes.
+    let (sync_parent, sync_child) = {
+        let (a, b) = io::socketpair_seqpacket()
+            .map_err(|e| parent_setup("parent.socketpair", e, "sync socket".to_string()))?;
+        io::set_nonblock(a)
+            .map_err(|e| parent_setup("parent.socketpair", e, "sync socket".to_string()))?;
+        // SAFETY: each raw fd is wrapped exactly once, right after creation.
+        unsafe { (OwnedFd::from_raw_fd(a), OwnedFd::from_raw_fd(b)) }
+    };
+    let (stdout_parent, stdout_child): (Option<OwnedFd>, Option<OwnedFd>) =
+        if p.stdout_file.is_none() {
+            let (r, w) =
+                io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
+            io::set_nonblock(r)
+                .map_err(|e| parent_setup("parent.pipes", e, "stdout".to_string()))?;
+            // SAFETY: each raw fd is wrapped exactly once, right after creation.
+            (
+                Some(unsafe { OwnedFd::from_raw_fd(r) }),
+                Some(unsafe { OwnedFd::from_raw_fd(w) }),
+            )
+        } else {
+            (None, None)
+        };
+    let (stderr_parent, stderr_child): (Option<OwnedFd>, Option<OwnedFd>) =
+        if p.stderr_file.is_none() {
+            let (r, w) =
+                io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            io::set_nonblock(r)
+                .map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            // SAFETY: each raw fd is wrapped exactly once, right after creation.
+            (
+                Some(unsafe { OwnedFd::from_raw_fd(r) }),
+                Some(unsafe { OwnedFd::from_raw_fd(w) }),
+            )
+        } else {
+            (None, None)
+        };
+    let (stdin_child, stdin_parent): (Option<OwnedFd>, Option<OwnedFd>) = if p.stdin.is_some() {
+        let (r, w) =
+            io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
+        io::set_nonblock(w).map_err(|e| parent_setup("parent.pipes", e, "stdin".to_string()))?;
+        // SAFETY: each raw fd is wrapped exactly once, right after creation.
+        (
+            Some(unsafe { OwnedFd::from_raw_fd(r) }),
+            Some(unsafe { OwnedFd::from_raw_fd(w) }),
+        )
+    } else {
+        (None, None)
+    };
+
+    // 6. Pre-serialize the child state.
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let cstring = |s: &str| -> Result<CString, ExecFailure> {
+        CString::new(s)
+            .map_err(|_| ExecFailure::BadParams(format!("the string {s:?} contains a NUL byte")))
+    };
+    let mut argv = Vec::with_capacity(1 + p.args.len());
+    argv.push(cstring(&p.executable)?);
+    for arg in &p.args {
+        argv.push(cstring(arg)?);
+    }
+    let mut envp = Vec::with_capacity(p.envs.len());
+    for (key, value) in &p.envs {
+        envp.push(cstring(&format!("{key}={value}"))?);
+    }
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp_ptrs: Vec<*const libc::c_char> = envp
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let exec_candidates = if p.executable.contains('/') {
+        vec![cstring(&p.executable)?]
+    } else {
+        let path = p.envs.get("PATH").ok_or_else(|| {
+            ExecFailure::BadParams(
+                "executable without '/' requires envs['PATH'] to find it inside the sandbox"
+                    .to_string(),
+            )
+        })?;
+        path.split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| cstring(&format!("{dir}/{}", p.executable)))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let work_src = cstring(&work_dir.display().to_string())?;
+    let rlimits = RlimitSpec {
+        cpu: p.cpu_time_limit_ms.map(|ms| {
+            let soft = ms.div_ceil(1000) as libc::rlim_t;
+            (soft, soft + 1)
+        }),
+        fsize: [
+            p.stdout_limit_bytes.filter(|_| p.stdout_file.is_some()),
+            p.stderr_limit_bytes.filter(|_| p.stderr_file.is_some()),
+        ]
+        .into_iter()
+        .flatten()
+        .max(),
+        nofile: p.open_file_limit,
+        stack: p.stack_limit_bytes,
+        as_bytes: p.address_space_limit_bytes,
+    };
+    let spec = ChildSpec {
+        expected_ppid: std::process::id() as i32,
+        debug,
+        idmap: idmap::Idmap {
+            uid_line: format!("0 {euid} 1\n").into_bytes(),
+            gid_line: format!("0 {egid} 1\n").into_bytes(),
+        },
+        rootfs_path: cstring(&rootfs.display().to_string())?,
+        work_src,
+        argv,
+        argv_ptrs,
+        envp,
+        envp_ptrs,
+        exec_candidates,
+        cwd: cstring(&p.cwd)?,
+        stdin_file: p.stdin_file.as_deref().map(cstring).transpose()?,
+        stdout_file: p.stdout_file.as_deref().map(cstring).transpose()?,
+        stderr_file: p.stderr_file.as_deref().map(cstring).transpose()?,
+        stdin_pipe_r: stdin_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+        stdout_pipe_w: stdout_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+        stderr_pipe_w: stderr_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+        seccomp_programs,
+        landlock_masks,
+        rlimits,
+        sync_fd: sync_child.as_raw_fd(),
+    };
+
+    // 7. clone3: one call creates every namespace.
+    let flags: u64 = (libc::CLONE_NEWUSER
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_PIDFD) as u64;
+    let mut pidfd: u64 = 0;
+    let mut args = CloneArgs {
+        flags,
+        pidfd: &mut pidfd as *mut u64 as u64,
+        exit_signal: libc::SIGCHLD as u64,
+        ..CloneArgs::default()
+    };
+    // SAFETY: `args` is a plain 64-byte struct; the child continues on the
+    // same (COW) stack and only reads `&spec`.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &mut args as *mut CloneArgs,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    let pid = if r == -1 {
+        return Err(parent_setup(
+            "parent.clone3",
+            std::io::Error::last_os_error(),
+            String::new(),
+        ));
+    } else if r == 0 {
+        // The child: never returns.
+        unsafe { child::entry(&spec) }
+    } else {
+        r as i32
+    };
+    // SAFETY: the CLONE_PIDFD out-param was filled by a successful clone3.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
+    log(
+        debug,
+        &format!("clone3 ok: pid={pid} pidfd={}", pidfd.as_raw_fd()),
+    );
+
+    drop(sync_child);
+    drop(stdout_child);
+    drop(stderr_child);
+    drop(stdin_child);
+
+    // 8. Park the child in the run cgroup *before* "go".
+    if let Err(msg) = run_cg.attach(pid) {
+        kill_child(pid, pidfd.as_raw_fd());
+        return Err(ExecFailure::Host(msg));
+    }
+    log(
+        debug,
+        &format!("child {pid} attached to {}", run_cg.path().display()),
+    );
+
+    // 9. "go" + supervise.
+    let t0 = Instant::now();
+    if let Err(e) = io::write_all_fd(sync_parent.as_raw_fd(), b"g") {
+        kill_child(pid, pidfd.as_raw_fd());
+        return Err(parent_setup("parent.go", e, "sync socket".to_string()));
+    }
+    let wall_deadline = p
+        .wall_time_limit_ms
+        .map(|ms| t0 + Duration::from_millis(ms.min(365 * 24 * 3600 * 1000)));
+    let supervise_input = supervise::Input {
+        pid,
+        pidfd,
+        sync: sync_parent,
+        stdout: stdout_parent,
+        stderr: stderr_parent,
+        stdin: stdin_parent,
+        stdin_bytes: p.stdin.clone().unwrap_or_default(),
+        stdout_limit_bytes: p.stdout_limit_bytes,
+        stderr_limit_bytes: p.stderr_limit_bytes,
+        wall_deadline,
+        cgroup: run_cg.clone(),
+    };
+    let (supervised, stdout_buf, stderr_buf) = match supervise::run(supervise_input) {
+        Ok(value) => value,
+        Err(supervise::Error::Interrupted) => return Err(ExecFailure::Interrupted),
+        Err(supervise::Error::Io(msg)) => {
+            return Err(ExecFailure::Setup {
+                step: "parent.supervise",
+                errno: 0,
+                context: msg,
+            });
+        }
+    };
+
+    // 10. Reap and interpret the sync report (ExecSetupError).
+    let wait_status = waitpid_blocking(pid);
+    let (exit_code, signal) = decode_status(wait_status);
+    let wall_time_used_ms = t0.elapsed().as_millis() as u64;
+    log(
+        debug,
+        &format!("child reaped: exit_code={exit_code:?} signal={signal:?}"),
+    );
+
+    if let Some((raw_step, errno)) = supervised.setup_error {
+        let (step, context) = match Step::from_raw(raw_step) {
+            Some(step @ Step::Chdir) => (step.name(), "cwd does not exist".to_string()),
+            Some(step @ Step::Execve) => (
+                step.name(),
+                format!("executable {:?} could not be started", p.executable),
+            ),
+            Some(step) => (step.name(), String::new()),
+            None => ("child", format!("unknown step {raw_step}")),
+        };
+        return Err(ExecFailure::Setup {
+            step,
+            errno,
+            context,
+        });
+    }
+
+    let metrics = run_cg.finish();
+    log(
+        debug,
+        &format!(
+            "metrics: cpu={} ms memory={} bytes oom_kill={}",
+            metrics.cpu_time_used_ms, metrics.memory_used_bytes, metrics.oom_kill
+        ),
+    );
+
+    // 11. Verdict (ladder: OLE > MLE > TLE > AC/RE).
+    let file_over = output_file_over(work_fd.as_raw_fd(), p, exit_code);
+    let (status, error) = classify(
+        exit_code,
+        signal,
+        wall_time_used_ms,
+        &supervised,
+        &metrics,
+        &file_over,
+        p,
+    );
+    log(debug, &format!("verdict: {status} ({error:?})"));
+    let mut outcome = Outcome {
+        status,
+        exit_code,
+        signal,
+        cpu_time_used_ms: metrics.cpu_time_used_ms,
+        wall_time_used_ms,
+        memory_used_bytes: metrics.memory_used_bytes,
+        stdout: if p.stdout_file.is_some() {
+            None
+        } else {
+            Some(stdout_buf)
+        },
+        stderr: if p.stderr_file.is_some() {
+            None
+        } else {
+            Some(stderr_buf)
+        },
+        files: Vec::new(),
+        error,
+    };
+
+    // 12. copy_out.
+    let files = match io::read_copy_out(
+        work_fd.as_raw_fd(),
+        &p.cwd,
+        &p.copy_out,
+        p.copy_out_limit_bytes,
+    ) {
+        Ok(files) => files,
+        Err(failure) => {
+            return Err(ExecFailure::CopyOut {
+                key: failure.key,
+                reason: failure.reason,
+                result: Box::new(outcome),
+            });
+        }
+    };
+    outcome.files = files;
+
+    Ok(outcome)
+}
+
+fn kill_child(pid: i32, pidfd: RawFd) {
+    // SAFETY: pidfd_send_signal(2) with a null siginfo.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd,
+            libc::SIGKILL as libc::c_int,
+            std::ptr::null::<libc::c_void>(),
+            0u32,
+        )
+    };
+    supervise::reap(pid);
+}
+
+fn output_file_over(work_fd: RawFd, p: &ExecParams, exit_code: Option<i32>) -> Vec<&'static str> {
+    let mut over = Vec::new();
+    for (name, file, limit) in [
+        ("stdout", p.stdout_file.as_deref(), p.stdout_limit_bytes),
+        ("stderr", p.stderr_file.as_deref(), p.stderr_limit_bytes),
+    ] {
+        let (Some(file), Some(limit)) = (file, limit) else {
+            continue;
+        };
+        let Ok(path) = io::normalized_sandbox_path(file, &p.cwd) else {
+            continue;
+        };
+        if !path.starts_with("/work") {
+            continue;
+        }
+        if io::open_beneath(work_fd, &path).is_ok_and(|f| {
+            f.metadata().is_ok_and(|meta| {
+                meta.is_file()
+                    && (meta.len() > limit || (meta.len() == limit && exit_code != Some(0)))
+            })
+        }) {
+            over.push(name);
+        }
+    }
+    over
+}
+
+fn classify(
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    wall_time_used_ms: u64,
+    supervised: &supervise::Supervised,
+    metrics: &cgroup::RunMetrics,
+    file_over: &[&'static str],
+    p: &ExecParams,
+) -> (String, Option<String>) {
+    let mut culprits: Vec<&str> = Vec::new();
+    if supervised.stdout_over {
+        culprits.push("stdout");
+    }
+    if supervised.stderr_over {
+        culprits.push("stderr");
+    }
+    culprits.extend(file_over.iter().copied());
+    if culprits.is_empty() && signal == Some(libc::SIGXFSZ) {
+        culprits.push("a *_file write hit RLIMIT_FSIZE");
+    }
+    if !culprits.is_empty() {
+        return (
+            "OLE".to_string(),
+            Some(format!("output limit exceeded ({})", culprits.join(", "))),
+        );
+    }
+
+    if metrics.oom_kill {
+        return (
+            "MLE".to_string(),
+            Some(match p.memory_limit_bytes {
+                Some(limit) => {
+                    format!("the sandbox was OOM-killed (memory_limit_bytes={limit})")
+                }
+                None => "the sandbox was OOM-killed".to_string(),
+            }),
+        );
+    }
+    if let Some(limit) = p.memory_limit_bytes
+        && metrics.memory_used_bytes >= limit
+        && exit_code != Some(0)
+    {
+        return (
+            "MLE".to_string(),
+            Some(format!(
+                "memory used {} bytes, at or above memory_limit_bytes={limit}",
+                metrics.memory_used_bytes
+            )),
+        );
+    }
+
+    if supervised.wall_timeout {
+        return (
+            "TLE".to_string(),
+            Some(format!(
+                "wall time used {wall_time_used_ms} ms, at the wall_time_limit_ms={} deadline (killed)",
+                p.wall_time_limit_ms.unwrap_or_default()
+            )),
+        );
+    }
+    if signal == Some(libc::SIGXCPU) {
+        return (
+            "TLE".to_string(),
+            Some("cpu time limit reached (SIGXCPU)".to_string()),
+        );
+    }
+    if let Some(limit) = p.cpu_time_limit_ms
+        && metrics.cpu_time_used_ms > limit
+    {
+        return (
+            "TLE".to_string(),
+            Some(format!(
+                "cpu time used {} ms exceeds cpu_time_limit_ms={limit}",
+                metrics.cpu_time_used_ms
+            )),
+        );
+    }
+
+    match (exit_code, signal) {
+        (Some(0), _) => ("AC".to_string(), None),
+        (Some(code), _) => ("RE".to_string(), Some(format!("exited with code {code}"))),
+        (None, Some(sig)) => (
+            "RE".to_string(),
+            Some(format!(
+                "killed by signal {sig} ({})",
+                common::signal_name(sig)
+            )),
+        ),
+        (None, None) => (
+            "RE".to_string(),
+            Some("the child did not report an exit status".to_string()),
+        ),
+    }
+}
+
+fn parent_setup(step: &'static str, e: std::io::Error, context: String) -> ExecFailure {
+    ExecFailure::Setup {
+        step,
+        errno: e.raw_os_error().unwrap_or(0),
+        context: if context.is_empty() {
+            e.to_string()
+        } else {
+            format!("{context}: {e}")
+        },
+    }
+}
+
+fn waitpid_blocking(pid: i32) -> libc::c_int {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: `status` is a valid out-pointer.
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if r == pid {
+            return status;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return -1;
+        }
+    }
+}
+
+fn decode_status(status: libc::c_int) -> (Option<i32>, Option<i32>) {
+    if libc::WIFEXITED(status) {
+        (Some(libc::WEXITSTATUS(status)), None)
+    } else if libc::WIFSIGNALED(status) {
+        (None, Some(libc::WTERMSIG(status)))
+    } else {
+        (None, None)
+    }
+}

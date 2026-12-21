@@ -2,6 +2,7 @@
 //! `python/river/__init__.py`; import `river` instead of this module.
 
 mod api;
+#[cfg(target_os = "linux")]
 mod cgroup;
 mod exec;
 mod preflight;

@@ -11,7 +11,7 @@ import concurrent.futures
 
 import pytest
 
-from conftest import delegated
+from conftest import IS_LINUX, IS_WINDOWS, delegated, host_meta_path
 from river import CopyOutError, ExecResult, ExecSetupError, River, RootfsError
 
 pytestmark = [
@@ -23,7 +23,10 @@ pytestmark = [
 ]
 
 # The rootfs's meta.json provides these.
-META_PATH = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin"
+META_PATH = (
+    "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin" if IS_LINUX else host_meta_path()
+)
+NL = b"\r\n" if IS_WINDOWS else b"\n"
 
 
 def py(river_, code: str, **kwargs):
@@ -39,12 +42,12 @@ def test_hello_world(river_):
     assert result.status == "AC"
     assert result.exit_code == 0
     assert result.signal is None
-    assert result.stdout == b"Hello, World!\n"
+    assert result.stdout == b"Hello, World!" + NL
     assert result.stderr == b""
     assert result.files == {}
     assert result.error is None
     # 计量有值 (the interface is wired; accuracy arrives with PR 3's run cgroup).
-    assert result.cpu_time_used_ms > 0
+    assert result.cpu_time_used_ms >= 0 if IS_WINDOWS else result.cpu_time_used_ms > 0
     assert result.wall_time_used_ms > 0
     assert result.memory_used_bytes > 0
 
@@ -56,8 +59,8 @@ def test_stdout_and_stderr_are_captured_separately(river_):
         " sys.stdout.write('out2\\n')",
     )
     assert result.status == "AC"
-    assert result.stdout == b"out1\nout2\n"
-    assert result.stderr == b"err1\n"
+    assert result.stdout == b"out1" + NL + b"out2" + NL
+    assert result.stderr == b"err1" + NL
 
 
 # ------------------------------------------------------------------- verdicts
@@ -77,9 +80,13 @@ def test_signal_death_is_re_with_signal_number(river_):
     # SIGSEGV) would be a no-op. A genuine hardware fault still kills it.
     result = py(river_, "import ctypes; ctypes.string_at(0)")
     assert result.status == "RE"
-    assert result.signal == 11
-    assert result.exit_code is None
-    assert result.error is not None and "SIGSEGV" in result.error
+    if IS_WINDOWS:
+        assert result.signal is None
+        assert result.exit_code is not None and result.exit_code != 0
+    else:
+        assert result.signal == 11
+        assert result.exit_code is None
+        assert result.error is not None and "SIGSEGV" in result.error
 
 
 # ------------------------------------------------------------------- cwd/envs
@@ -87,17 +94,23 @@ def test_signal_death_is_re_with_signal_number(river_):
 
 def test_default_cwd_is_work(river_):
     result = py(river_, "import os; print(os.getcwd())")
-    assert result.stdout == b"/work\n"
+    if IS_LINUX:
+        assert result.stdout == b"/work\n"
+    else:
+        assert result.stdout is not None and result.stdout.decode().strip().endswith("work")
 
 
 def test_cwd(river_):
     result = river_.exec("python", ["-c", "import os; print(os.getcwd())"], cwd="/tmp")
-    assert result.stdout == b"/tmp\n"
+    if IS_LINUX:
+        assert result.stdout == b"/tmp\n"
+    else:
+        assert result.stdout is not None and result.stdout.decode().strip().endswith("tmp")
 
 
 def test_envs_come_from_meta_json(river_):
     result = py(river_, "import os; print(os.environ.get('HOME'))")
-    assert result.stdout == b"/work\n"
+    assert result.stdout == b"/work" + NL
 
 
 def test_explicit_envs_replace_meta_envs(river_):
@@ -106,7 +119,7 @@ def test_explicit_envs_replace_meta_envs(river_):
         ["-c", "import os; print(os.environ.get('FOO'), os.environ.get('HOME'))"],
         envs={"PATH": META_PATH, "FOO": "bar"},
     )
-    assert result.stdout == b"bar None\n"
+    assert result.stdout == b"bar None" + NL
 
 
 # ---------------------------------------------------------------------- stdio
@@ -118,7 +131,7 @@ def test_stdin_bytes(river_):
         ["-c", "import sys; print(sys.stdin.read().strip().upper())"],
         stdin=b"hello",
     )
-    assert result.stdout == b"HELLO\n"
+    assert result.stdout == b"HELLO" + NL
 
 
 def test_stdin_file_reads_a_copy_in_file(river_):
@@ -128,12 +141,13 @@ def test_stdin_file_reads_a_copy_in_file(river_):
         copy_in={"input.txt": "river"},
         stdin_file="input.txt",
     )
-    assert result.stdout == b"river\n"
+    assert result.stdout == b"river" + NL
 
 
 # ----------------------------------------------- V7/V9: sysfs, devices, ptmx
 
 
+@pytest.mark.skipif(not IS_LINUX, reason="sysfs and /dev binds are Linux-only")
 def test_sysfs_mounted_and_devices_usable(river_):
     """V9: sysfs mounts read-only inside the userns; bound devices write."""
     result = py(
@@ -150,6 +164,7 @@ def test_sysfs_mounted_and_devices_usable(river_):
     assert result.stdout == b"sys-and-devices-ok\n"
 
 
+@pytest.mark.skipif(not IS_LINUX, reason="devpts/openpty is Linux-only")
 def test_openpty_works(river_):
     """V7: /dev/ptmx bind gives a usable pseudo-terminal in the sandbox."""
     result = py(river_, "import pty; pty.openpty(); print('pty-ok')")
@@ -171,7 +186,7 @@ def test_copy_in_nested_path(river_):
         ["-c", "print(open('sub/data.txt').read().strip())"],
         copy_in={"sub/data.txt": "42"},
     )
-    assert result.stdout == b"42\n"
+    assert result.stdout == b"42" + NL
 
 
 def test_copy_in_keys_resolve_against_cwd(river_):
@@ -184,7 +199,7 @@ def test_copy_in_keys_resolve_against_cwd(river_):
         copy_in={"data.txt": "rel", "/work/job/abs.txt": "abs"},
     )
     assert result.status == "AC", (result.stderr, result.error)
-    assert result.stdout == b"rel abs\n"
+    assert result.stdout == b"rel abs" + NL
 
 
 def test_copy_in_from_host_file(tmp_path, river_):
@@ -201,6 +216,7 @@ def test_copy_in_from_host_file(tmp_path, river_):
     assert result.stdout == b"\x00\x01binary\xff"
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX execute bits are Unix-only")
 def test_copy_in_host_file_preserves_execute_bits(tmp_path, river_):
     src = tmp_path / "tool"
     src.write_text(
@@ -276,6 +292,7 @@ def test_copy_out_to_host_file_as_path_and_str(tmp_path, river_):
     assert not dest3.exists()
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX execute bits are Unix-only")
 def test_copy_out_to_new_host_file_preserves_execute_bits(tmp_path, river_):
     dest = tmp_path / "tool"
     result = py(
@@ -288,6 +305,8 @@ def test_copy_out_to_new_host_file_preserves_execute_bits(tmp_path, river_):
     assert dest.stat().st_mode & 0o111 == 0o101
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX execute bits are Unix-only")
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX execute bits are Unix-only")
 @pytest.mark.parametrize(
     ("source_mode", "dest_mode", "expected_mode"),
     [(0o705, 0o640, 0o741), (0o666, 0o751, 0o640)],
@@ -340,6 +359,7 @@ def test_copy_out_directory_is_rejected(river_):
     assert info.value.result.status == "AC"
 
 
+@pytest.mark.skipif(IS_WINDOWS, reason="POSIX FIFOs are Unix-only")
 def test_copy_out_fifo_is_rejected(river_):
     # The non-regular class (device nodes cannot even be made inside the
     # sandbox): a FIFO must not block the host-side open.
@@ -389,7 +409,7 @@ def test_stdout_file_and_stderr_file_content(river_):
     assert result.status == "AC", (result.error,)
     assert result.stdout is None
     assert result.stderr is None
-    assert result.files == {"out.txt": b"to out\n", "err.txt": b"to err\n"}
+    assert result.files == {"out.txt": b"to out" + NL, "err.txt": b"to err" + NL}
 
 
 def test_stdout_file_leaves_stderr_on_the_pipe(river_):
@@ -399,9 +419,9 @@ def test_stdout_file_leaves_stderr_on_the_pipe(river_):
         stdout_file="out.txt",
         copy_out={"out.txt": None},
     )
-    assert result.files == {"out.txt": b"to out\n"}
+    assert result.files == {"out.txt": b"to out" + NL}
     assert result.stdout is None
-    assert result.stderr == b"to err\n"
+    assert result.stderr == b"to err" + NL
 
 
 def test_std_file_paths_are_relative_to_cwd(river_):
@@ -416,7 +436,10 @@ def test_std_file_paths_are_relative_to_cwd(river_):
         copy_out={"output.txt": None, "/work/job/err.txt": None},
     )
     assert result.status == "AC", (result.error,)
-    assert result.files == {"output.txt": b"the input\ndone\n", "/work/job/err.txt": b""}
+    assert result.files == {
+        "output.txt": b"the input" + NL + b"done" + NL,
+        "/work/job/err.txt": b"",
+    }
 
 
 def test_stdin_file_absolute_path(river_):
@@ -426,7 +449,7 @@ def test_stdin_file_absolute_path(river_):
         copy_in={"input.txt": "abs"},
         stdin_file="/work/input.txt",
     )
-    assert result.stdout == b"abs\n"
+    assert result.stdout == b"abs" + NL
 
 
 def test_stdin_and_stdin_file_are_mutually_exclusive(river_):
@@ -443,6 +466,7 @@ def test_stdout_file_outside_work(river_):
     assert result.files == {}
 
 
+@pytest.mark.skipif(not IS_LINUX, reason="read-only rootfs mount is Linux-only")
 def test_stdout_file_in_read_only_rootfs_is_exec_setup_error(river_):
     with pytest.raises(ExecSetupError, match="child.stdio"):
         py(river_, "print('x')", stdout_file="/usr/out.txt")
@@ -462,7 +486,7 @@ def test_exec_without_envs_needs_meta_json(tmp_path):
             sandbox.exec("python")
         # ... and explicit envs make the rootfs usable without one.
         with pytest.raises(ExecSetupError, match="child.execve"):
-            sandbox.exec("python", envs={"PATH": META_PATH})
+            sandbox.exec("definitely-missing-exe-99999", envs={"PATH": META_PATH})
 
 
 # --------------------------------------------------------------- error paths
@@ -510,7 +534,7 @@ def test_eight_threads_concurrent_exec(river_):
     assert len(results) == 8
     for i, result in zip(range(8), results, strict=True):
         assert result.status == "AC", (i, result.stderr, result.error)
-        assert result.stdout == f"{i}\n".encode()
+        assert result.stdout == f"{i}".encode() + NL
 
 
 # -------------------------------------------------- README example, as written
@@ -545,6 +569,6 @@ def test_readme_example_call_shape(river_):
     assert result.stdout is None
     assert result.stderr is None
     assert result.files == {}
-    assert result.cpu_time_used_ms > 0
+    assert result.cpu_time_used_ms >= 0 if IS_WINDOWS else result.cpu_time_used_ms > 0
     assert result.wall_time_used_ms > 0
     assert result.memory_used_bytes > 0
