@@ -8,7 +8,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::exec::{self, CopyInValue, ExecFailure, ExecParams};
+use crate::exec::{self, CopyInValue, ExecFailure, ExecParams, InteractOptions, InteractRole};
 use crate::preflight;
 
 pyo3::create_exception!(
@@ -146,88 +146,31 @@ impl River {
         stack_limit_bytes: Option<u64>,
         address_space_limit_bytes: Option<u64>,
     ) -> PyResult<ExecResult> {
-        // ------------------------------------------------- extract & validate
-        let executable = str_or_path(py, executable)?;
-        let args = args.unwrap_or_default();
-        let cwd = cwd.unwrap_or_else(|| "/work".to_string());
-        let envs = match envs {
-            Some(value) => extract_envs(py, value)?,
-            None => self.envs.clone().ok_or_else(|| {
-                RootfsError::new_err(format!(
-                    "envs is None but the rootfs {} has no meta.json providing envs",
-                    self.rootfs.display()
-                ))
-            })?,
-        };
-        let stdin_data = stdin.map(|b| b.bind(py).as_bytes().to_vec());
-        if stdin_data.is_some() && stdin_file.is_some() {
-            return Err(PyValueError::new_err(
-                "stdin and stdin_file are mutually exclusive",
-            ));
-        }
-        if !cwd.starts_with('/') {
-            return Err(PyValueError::new_err(format!(
-                "cwd {cwd:?} must be an absolute sandbox path"
-            )));
-        }
-        if executable.is_empty() {
-            return Err(PyValueError::new_err("executable must not be empty"));
-        }
-        #[cfg(windows)]
-        let executable_has_sep = executable.contains('/') || executable.contains('\\');
-        #[cfg(not(windows))]
-        let executable_has_sep = executable.contains('/');
-        #[cfg(windows)]
-        let has_path_env = envs.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
-        #[cfg(not(windows))]
-        let has_path_env = envs.contains_key("PATH");
-        if !executable_has_sep && !has_path_env {
-            return Err(PyValueError::new_err(
-                "executable without '/' requires envs['PATH'] so the sandbox can find it",
-            ));
-        }
-        let copy_in = match copy_in {
-            None => Vec::new(),
-            Some(value) => extract_copy_in(py, value)?,
-        };
-        let copy_out = match copy_out {
-            None => Vec::new(),
-            Some(value) => extract_copy_out(py, value)?,
-        };
-        // Keys normalize strictly below /work.
-        for (key, _) in &copy_in {
-            exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
-        }
-        for (key, _) in &copy_out {
-            exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
-        }
-
-        // From here the limits reach the run cgroup
-        // (`memory.max`, `pids.max`), the rlimits (`RLIMIT_*`) or the
-        // supervisor (wall clock, output caps).
-
-        let params = ExecParams {
+        let params = build_exec_params(
+            py,
+            &self.rootfs,
+            &self.envs,
             executable,
             args,
             cwd,
             envs,
-            stdin: stdin_data,
-            stdin_file,
-            stdout_file,
-            stderr_file,
-            stdout_limit_bytes,
-            stderr_limit_bytes,
             cpu_time_limit_ms,
             wall_time_limit_ms,
             memory_limit_bytes,
+            stdout_limit_bytes,
+            stderr_limit_bytes,
+            copy_in,
+            copy_out,
+            copy_out_limit_bytes,
+            stdin_file,
+            stdin,
+            stdout_file,
+            stderr_file,
             proc_limit,
             open_file_limit,
             stack_limit_bytes,
             address_space_limit_bytes,
-            copy_in,
-            copy_out,
-            copy_out_limit_bytes,
-        };
+        )?;
 
         // ------------------------------------------------------- run, GIL-free
         let outcome = py
@@ -235,6 +178,229 @@ impl River {
             .map_err(|failure| failure_to_err(py, failure))?;
         build_result(py, outcome)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_exec_params(
+    py: Python<'_>,
+    rootfs: &std::path::Path,
+    default_envs: &Option<HashMap<String, String>>,
+    executable: Py<PyAny>,
+    args: Option<Vec<String>>,
+    cwd: Option<String>,
+    envs: Option<Py<PyAny>>,
+    cpu_time_limit_ms: Option<u64>,
+    wall_time_limit_ms: Option<u64>,
+    memory_limit_bytes: Option<u64>,
+    stdout_limit_bytes: Option<u64>,
+    stderr_limit_bytes: Option<u64>,
+    copy_in: Option<Py<PyAny>>,
+    copy_out: Option<Py<PyAny>>,
+    copy_out_limit_bytes: Option<u64>,
+    stdin_file: Option<String>,
+    stdin: Option<Py<PyBytes>>,
+    stdout_file: Option<String>,
+    stderr_file: Option<String>,
+    proc_limit: Option<u64>,
+    open_file_limit: Option<u64>,
+    stack_limit_bytes: Option<u64>,
+    address_space_limit_bytes: Option<u64>,
+) -> PyResult<ExecParams> {
+    let executable = str_or_path(py, executable)?;
+    let args = args.unwrap_or_default();
+    let cwd = cwd.unwrap_or_else(|| "/work".to_string());
+    let envs = match envs {
+        Some(value) => extract_envs(py, value)?,
+        None => default_envs.clone().ok_or_else(|| {
+            RootfsError::new_err(format!(
+                "envs is None but the rootfs {} has no meta.json providing envs",
+                rootfs.display()
+            ))
+        })?,
+    };
+    let stdin_data = stdin.map(|b| b.bind(py).as_bytes().to_vec());
+    if stdin_data.is_some() && stdin_file.is_some() {
+        return Err(PyValueError::new_err(
+            "stdin and stdin_file are mutually exclusive",
+        ));
+    }
+    if !cwd.starts_with('/') {
+        return Err(PyValueError::new_err(format!(
+            "cwd {cwd:?} must be an absolute sandbox path"
+        )));
+    }
+    if executable.is_empty() {
+        return Err(PyValueError::new_err("executable must not be empty"));
+    }
+    #[cfg(windows)]
+    let executable_has_sep = executable.contains('/') || executable.contains('\\');
+    #[cfg(not(windows))]
+    let executable_has_sep = executable.contains('/');
+    #[cfg(windows)]
+    let has_path_env = envs.keys().any(|k| k.eq_ignore_ascii_case("PATH"));
+    #[cfg(not(windows))]
+    let has_path_env = envs.contains_key("PATH");
+    if !executable_has_sep && !has_path_env {
+        return Err(PyValueError::new_err(
+            "executable without '/' requires envs['PATH'] so the sandbox can find it",
+        ));
+    }
+    let copy_in = match copy_in {
+        None => Vec::new(),
+        Some(value) => extract_copy_in(py, value)?,
+    };
+    let copy_out = match copy_out {
+        None => Vec::new(),
+        Some(value) => extract_copy_out(py, value)?,
+    };
+    // Keys normalize strictly below /work.
+    for (key, _) in &copy_in {
+        exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
+    }
+    for (key, _) in &copy_out {
+        exec::sandbox_path(key, &cwd).map_err(RootfsError::new_err)?;
+    }
+
+    Ok(ExecParams {
+        executable,
+        args,
+        cwd,
+        envs,
+        stdin: stdin_data,
+        stdin_file,
+        stdout_file,
+        stderr_file,
+        stdout_limit_bytes,
+        stderr_limit_bytes,
+        cpu_time_limit_ms,
+        wall_time_limit_ms,
+        memory_limit_bytes,
+        proc_limit,
+        open_file_limit,
+        stack_limit_bytes,
+        address_space_limit_bytes,
+        copy_in,
+        copy_out,
+        copy_out_limit_bytes,
+    })
+}
+
+/// Extracts a Python `ProcessSpec` into `(rootfs, ExecParams)`.
+fn extract_process_spec(
+    py: Python<'_>,
+    spec: &Bound<'_, PyAny>,
+) -> PyResult<(PathBuf, ExecParams)> {
+    let river_obj = spec.getattr("river")?;
+    let river: PyRef<'_, River> = river_obj.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "ProcessSpec.river must be a River instance, got {}",
+            river_obj
+                .get_type()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "unknown".to_string())
+        ))
+    })?;
+    let rootfs = river.rootfs.clone();
+    let default_envs = river.envs.clone();
+    drop(river);
+
+    let executable = spec.getattr("executable")?.unbind();
+    let args: Option<Vec<String>> = spec.getattr("args")?.extract()?;
+    let cwd: Option<String> = spec.getattr("cwd")?.extract()?;
+    let envs_obj = spec.getattr("envs")?;
+    let envs = if envs_obj.is_none() {
+        None
+    } else {
+        Some(envs_obj.unbind())
+    };
+    let cpu_time_limit_ms: Option<u64> = spec.getattr("cpu_time_limit_ms")?.extract()?;
+    let wall_time_limit_ms: Option<u64> = spec.getattr("wall_time_limit_ms")?.extract()?;
+    let memory_limit_bytes: Option<u64> = spec.getattr("memory_limit_bytes")?.extract()?;
+    let stderr_limit_bytes: Option<u64> = spec.getattr("stderr_limit_bytes")?.extract()?;
+    let copy_in_obj = spec.getattr("copy_in")?;
+    let copy_in = if copy_in_obj.is_none() {
+        None
+    } else {
+        Some(copy_in_obj.unbind())
+    };
+    let copy_out_obj = spec.getattr("copy_out")?;
+    let copy_out = if copy_out_obj.is_none() {
+        None
+    } else {
+        Some(copy_out_obj.unbind())
+    };
+    let copy_out_limit_bytes: Option<u64> = spec.getattr("copy_out_limit_bytes")?.extract()?;
+    let stderr_file: Option<String> = spec.getattr("stderr_file")?.extract()?;
+    let proc_limit: Option<u64> = spec.getattr("proc_limit")?.extract()?;
+    let open_file_limit: Option<u64> = spec.getattr("open_file_limit")?.extract()?;
+    let stack_limit_bytes: Option<u64> = spec.getattr("stack_limit_bytes")?.extract()?;
+    let address_space_limit_bytes: Option<u64> =
+        spec.getattr("address_space_limit_bytes")?.extract()?;
+
+    let params = build_exec_params(
+        py,
+        &rootfs,
+        &default_envs,
+        executable,
+        args,
+        cwd,
+        envs,
+        cpu_time_limit_ms,
+        wall_time_limit_ms,
+        memory_limit_bytes,
+        None,
+        stderr_limit_bytes,
+        copy_in,
+        copy_out,
+        copy_out_limit_bytes,
+        None,
+        None,
+        None,
+        stderr_file,
+        proc_limit,
+        open_file_limit,
+        stack_limit_bytes,
+        address_space_limit_bytes,
+    )?;
+    Ok((rootfs, params))
+}
+
+/// Runs a dual-sandbox interactive problem (`solution` <-> `interactor`) with
+/// direct OS pipes between their stdin/stdout streams.
+#[pyfunction]
+#[pyo3(signature = (
+    solution,
+    interactor,
+    *,
+    wall_time_limit_ms = None,
+    grace_period_ms = Some(500),
+))]
+pub fn interact(
+    py: Python<'_>,
+    solution: &Bound<'_, PyAny>,
+    interactor: &Bound<'_, PyAny>,
+    wall_time_limit_ms: Option<u64>,
+    grace_period_ms: Option<u64>,
+) -> PyResult<InteractResult> {
+    let (sol_rootfs, sol_params) = extract_process_spec(py, solution)?;
+    let (inter_rootfs, inter_params) = extract_process_spec(py, interactor)?;
+    let opts = InteractOptions {
+        wall_time_limit_ms,
+        grace_period_ms,
+    };
+    let outcome = py
+        .detach(|| {
+            exec::interact(
+                &sol_rootfs,
+                &sol_params,
+                &inter_rootfs,
+                &inter_params,
+                &opts,
+            )
+        })
+        .map_err(|failure| failure_to_err(py, failure))?;
+    build_interact_result(py, outcome)
 }
 
 /// `str | os.PathLike` → `String`.
@@ -378,6 +544,33 @@ fn failure_to_err(py: Python<'_>, failure: ExecFailure) -> PyErr {
             if let Err(setattr_err) = err.value(py).setattr("result", res) {
                 return setattr_err;
             }
+            if let Err(setattr_err) = err.value(py).setattr("interact_result", py.None()) {
+                return setattr_err;
+            }
+            err
+        }
+        ExecFailure::InteractCopyOut {
+            role,
+            key,
+            reason,
+            interact,
+        } => {
+            let err =
+                CopyOutError::new_err(format!("{} copy_out {key:?}: {reason}", role.as_str()));
+            let interact_res = match build_interact_result(py, *interact) {
+                Ok(r) => r,
+                Err(build_err) => return build_err,
+            };
+            let failing_res = match role {
+                InteractRole::Solution => interact_res.solution.clone_ref(py),
+                InteractRole::Interactor => interact_res.interactor.clone_ref(py),
+            };
+            if let Err(setattr_err) = err.value(py).setattr("result", failing_res) {
+                return setattr_err;
+            }
+            if let Err(setattr_err) = err.value(py).setattr("interact_result", interact_res) {
+                return setattr_err;
+            }
             err
         }
         ExecFailure::Interrupted => {
@@ -499,6 +692,95 @@ impl ExecResult {
             blob(&self.stderr)?,
             self.files.bind(py).repr()?,
             quoted(&self.error)
+        ))
+    }
+}
+
+/// `InteractOutcome` (plain Rust) → `InteractResult`.
+fn build_interact_result(
+    py: Python<'_>,
+    outcome: exec::InteractOutcome,
+) -> PyResult<InteractResult> {
+    let sol = Py::new(py, build_result(py, outcome.solution)?)?;
+    let inter = Py::new(py, build_result(py, outcome.interactor)?)?;
+    Ok(InteractResult {
+        solution: sol,
+        interactor: inter,
+        wall_time_used_ms: outcome.wall_time_used_ms,
+        first_exited: outcome.first_exited.map(|r| r.as_str().to_string()),
+        solution_finished_at_ms: outcome.solution_finished_at_ms,
+        interactor_finished_at_ms: outcome.interactor_finished_at_ms,
+        solution_terminated_by_peer: outcome.solution_terminated_by_peer,
+    })
+}
+
+/// Immutable outcome of one `interact()` call.
+#[pyclass(frozen, module = "river", get_all)]
+pub struct InteractResult {
+    pub solution: Py<ExecResult>,
+    pub interactor: Py<ExecResult>,
+    pub wall_time_used_ms: u64,
+    pub first_exited: Option<String>,
+    pub solution_finished_at_ms: u64,
+    pub interactor_finished_at_ms: u64,
+    pub solution_terminated_by_peer: bool,
+}
+
+#[pymethods]
+impl InteractResult {
+    #[new]
+    #[pyo3(signature = (
+        solution,
+        interactor,
+        wall_time_used_ms,
+        *,
+        first_exited = None,
+        solution_finished_at_ms = 0,
+        interactor_finished_at_ms = 0,
+        solution_terminated_by_peer = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        solution: Py<ExecResult>,
+        interactor: Py<ExecResult>,
+        wall_time_used_ms: u64,
+        first_exited: Option<String>,
+        solution_finished_at_ms: u64,
+        interactor_finished_at_ms: u64,
+        solution_terminated_by_peer: bool,
+    ) -> Self {
+        InteractResult {
+            solution,
+            interactor,
+            wall_time_used_ms,
+            first_exited,
+            solution_finished_at_ms,
+            interactor_finished_at_ms,
+            solution_terminated_by_peer,
+        }
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let first = self
+            .first_exited
+            .as_deref()
+            .map(|s| format!("'{s}'"))
+            .unwrap_or_else(|| "None".to_string());
+        Ok(format!(
+            "InteractResult(solution={}, interactor={}, wall_time_used_ms={}, \
+             first_exited={}, solution_finished_at_ms={}, interactor_finished_at_ms={}, \
+             solution_terminated_by_peer={})",
+            self.solution.bind(py).repr()?,
+            self.interactor.bind(py).repr()?,
+            self.wall_time_used_ms,
+            first,
+            self.solution_finished_at_ms,
+            self.interactor_finished_at_ms,
+            if self.solution_terminated_by_peer {
+                "True"
+            } else {
+                "False"
+            },
         ))
     }
 }

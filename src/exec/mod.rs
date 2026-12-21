@@ -31,7 +31,10 @@ mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
 
-pub use common::{CopyInValue, ExecFailure, ExecParams, Outcome, sandbox_path};
+pub use common::{
+    CopyInValue, ExecFailure, ExecParams, InteractOptions, InteractOutcome, InteractRole, Outcome,
+    sandbox_path,
+};
 
 #[cfg(target_os = "linux")]
 pub use linux::{ChildSpec, Step, SyncMsg};
@@ -51,5 +54,28 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     #[cfg(target_os = "macos")]
     {
         macos::run(rootfs, p)
+    }
+}
+
+/// Executes a dual-sandbox interactive run (`solution` <-> `interactor`) end to
+/// end. The GIL must be released.
+pub fn interact(
+    sol_rootfs: &Path,
+    sol_params: &ExecParams,
+    inter_rootfs: &Path,
+    inter_params: &ExecParams,
+    opts: &InteractOptions,
+) -> Result<InteractOutcome, ExecFailure> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::interact(sol_rootfs, sol_params, inter_rootfs, inter_params, opts)
+    }
+    #[cfg(windows)]
+    {
+        windows::interact(sol_rootfs, sol_params, inter_rootfs, inter_params, opts)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::interact(sol_rootfs, sol_params, inter_rootfs, inter_params, opts)
     }
 }

@@ -4,9 +4,10 @@
 //! values and `api.rs` turns them into Python exceptions.
 
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,13 @@ use seccompiler::BpfProgram;
 use crate::cgroup;
 use crate::preflight;
 
-use super::common::{self, DirCleanup, ExecFailure, ExecParams, Outcome, debug_enabled, log};
+use super::common::{
+    self, DirCleanup, ExecFailure, ExecParams, InteractOptions, InteractOutcome, InteractRole,
+    Outcome, debug_enabled, log,
+};
 use super::{child, idmap, io, landlock, seccomp, supervise};
+
+static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Step names, in the order the child executes them. The
 /// `child.*` names travel to `ExecSetupError` messages; `parent.*` steps
@@ -217,10 +223,9 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
 
     // 3. The host work directory and copy_in.
     let base = preflight::cached_workdir_base().map_err(ExecFailure::Host)?;
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let work_dir = base
         .join(std::process::id().to_string())
-        .join(SEQ.fetch_add(1, Ordering::Relaxed).to_string());
+        .join(WORK_SEQ.fetch_add(1, Ordering::Relaxed).to_string());
     fs::create_dir_all(&work_dir)
         .map_err(|e| ExecFailure::Host(format!("cannot create {}: {e}", work_dir.display())))?;
     let _work_cleanup = DirCleanup(work_dir.clone());
@@ -493,20 +498,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     );
 
     if let Some((raw_step, errno)) = supervised.setup_error {
-        let (step, context) = match Step::from_raw(raw_step) {
-            Some(step @ Step::Chdir) => (step.name(), "cwd does not exist".to_string()),
-            Some(step @ Step::Execve) => (
-                step.name(),
-                format!("executable {:?} could not be started", p.executable),
-            ),
-            Some(step) => (step.name(), String::new()),
-            None => ("child", format!("unknown step {raw_step}")),
-        };
-        return Err(ExecFailure::Setup {
-            step,
-            errno,
-            context,
-        });
+        return Err(decode_setup_error(raw_step, errno, &p.executable));
     }
 
     let metrics = run_cg.finish();
@@ -528,6 +520,8 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         &metrics,
         &file_over,
         p,
+        p.wall_time_limit_ms,
+        None,
     );
     log(debug, &format!("verdict: {status} ({error:?})"));
     let mut outcome = Outcome {
@@ -572,6 +566,528 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     Ok(outcome)
 }
 
+/// Prepared per-participant resources for [`interact`] before `clone3`.
+struct PreparedInteractChild {
+    run_cg: Arc<cgroup::RunCgroup>,
+    _work_cleanup: DirCleanup,
+    work_fd: File,
+    sync_parent: OwnedFd,
+    sync_child: OwnedFd,
+    stderr_parent: Option<OwnedFd>,
+    stderr_child: Option<OwnedFd>,
+    spec: ChildSpec,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_interact_child(
+    rootfs: &Path,
+    p: &ExecParams,
+    stdin_pipe_r: RawFd,
+    stdout_pipe_w: RawFd,
+    debug: bool,
+    seccomp_programs: &'static [BpfProgram],
+    landlock_masks: Option<landlock::Masks>,
+) -> Result<PreparedInteractChild, ExecFailure> {
+    let run_knobs = cgroup::RunKnobs {
+        memory_limit_bytes: p.memory_limit_bytes,
+        proc_limit: p.proc_limit,
+    };
+    let run_cg = Arc::new(cgroup::RunCgroup::create(&run_knobs).map_err(ExecFailure::Host)?);
+
+    let base = preflight::cached_workdir_base().map_err(ExecFailure::Host)?;
+    let work_dir = base
+        .join(std::process::id().to_string())
+        .join(WORK_SEQ.fetch_add(1, Ordering::Relaxed).to_string());
+    fs::create_dir_all(&work_dir)
+        .map_err(|e| ExecFailure::Host(format!("cannot create {}: {e}", work_dir.display())))?;
+    let work_cleanup = DirCleanup(work_dir.clone());
+    io::write_copy_in(&work_dir, &p.cwd, &p.copy_in).map_err(ExecFailure::Rootfs)?;
+    let work_fd = io::open_work_dir(&work_dir)
+        .map_err(|e| ExecFailure::Host(format!("cannot open {}: {e}", work_dir.display())))?;
+
+    let (sync_parent, sync_child) = {
+        let (a, b) = io::socketpair_seqpacket()
+            .map_err(|e| parent_setup("parent.socketpair", e, "sync socket".to_string()))?;
+        io::set_nonblock(a)
+            .map_err(|e| parent_setup("parent.socketpair", e, "sync socket".to_string()))?;
+        // SAFETY: each raw fd is wrapped exactly once, right after creation.
+        unsafe { (OwnedFd::from_raw_fd(a), OwnedFd::from_raw_fd(b)) }
+    };
+    let (stderr_parent, stderr_child): (Option<OwnedFd>, Option<OwnedFd>) =
+        if p.stderr_file.is_none() {
+            let (r, w) =
+                io::pipe().map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            io::set_nonblock(r)
+                .map_err(|e| parent_setup("parent.pipes", e, "stderr".to_string()))?;
+            // SAFETY: each raw fd is wrapped exactly once, right after creation.
+            (
+                Some(unsafe { OwnedFd::from_raw_fd(r) }),
+                Some(unsafe { OwnedFd::from_raw_fd(w) }),
+            )
+        } else {
+            (None, None)
+        };
+
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    let cstring = |s: &str| -> Result<CString, ExecFailure> {
+        CString::new(s)
+            .map_err(|_| ExecFailure::BadParams(format!("the string {s:?} contains a NUL byte")))
+    };
+    let mut argv = Vec::with_capacity(1 + p.args.len());
+    argv.push(cstring(&p.executable)?);
+    for arg in &p.args {
+        argv.push(cstring(arg)?);
+    }
+    let mut envp = Vec::with_capacity(p.envs.len());
+    for (key, value) in &p.envs {
+        envp.push(cstring(&format!("{key}={value}"))?);
+    }
+    let argv_ptrs: Vec<*const libc::c_char> = argv
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp_ptrs: Vec<*const libc::c_char> = envp
+        .iter()
+        .map(|c| c.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let exec_candidates = if p.executable.contains('/') {
+        vec![cstring(&p.executable)?]
+    } else {
+        let path = p.envs.get("PATH").ok_or_else(|| {
+            ExecFailure::BadParams(
+                "executable without '/' requires envs['PATH'] to find it inside the sandbox"
+                    .to_string(),
+            )
+        })?;
+        path.split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| cstring(&format!("{dir}/{}", p.executable)))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let work_src = cstring(&work_dir.display().to_string())?;
+    let rlimits = RlimitSpec {
+        cpu: p.cpu_time_limit_ms.map(|ms| {
+            let soft = ms.div_ceil(1000) as libc::rlim_t;
+            (soft, soft + 1)
+        }),
+        fsize: p.stderr_limit_bytes.filter(|_| p.stderr_file.is_some()),
+        nofile: p.open_file_limit,
+        stack: p.stack_limit_bytes,
+        as_bytes: p.address_space_limit_bytes,
+    };
+    let spec = ChildSpec {
+        expected_ppid: std::process::id() as i32,
+        debug,
+        idmap: idmap::Idmap {
+            uid_line: format!("0 {euid} 1\n").into_bytes(),
+            gid_line: format!("0 {egid} 1\n").into_bytes(),
+        },
+        rootfs_path: cstring(&rootfs.display().to_string())?,
+        work_src,
+        argv,
+        argv_ptrs,
+        envp,
+        envp_ptrs,
+        exec_candidates,
+        cwd: cstring(&p.cwd)?,
+        stdin_file: None,
+        stdout_file: None,
+        stderr_file: p.stderr_file.as_deref().map(cstring).transpose()?,
+        stdin_pipe_r,
+        stdout_pipe_w,
+        stderr_pipe_w: stderr_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
+        seccomp_programs,
+        landlock_masks,
+        rlimits,
+        sync_fd: sync_child.as_raw_fd(),
+    };
+
+    Ok(PreparedInteractChild {
+        run_cg,
+        _work_cleanup: work_cleanup,
+        work_fd,
+        sync_parent,
+        sync_child,
+        stderr_parent,
+        stderr_child,
+        spec,
+    })
+}
+
+fn spawn_clone3(spec: &ChildSpec) -> Result<(i32, OwnedFd), ExecFailure> {
+    let flags: u64 = (libc::CLONE_NEWUSER
+        | libc::CLONE_NEWNS
+        | libc::CLONE_NEWPID
+        | libc::CLONE_NEWNET
+        | libc::CLONE_NEWIPC
+        | libc::CLONE_NEWUTS
+        | libc::CLONE_NEWCGROUP
+        | libc::CLONE_PIDFD) as u64;
+    let mut pidfd: u64 = 0;
+    let mut args = CloneArgs {
+        flags,
+        pidfd: &mut pidfd as *mut u64 as u64,
+        exit_signal: libc::SIGCHLD as u64,
+        ..CloneArgs::default()
+    };
+    // SAFETY: `args` is a plain 64-byte struct; the child continues on the
+    // same (COW) stack and only reads `spec`.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &mut args as *mut CloneArgs,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    let pid = if r == -1 {
+        return Err(parent_setup(
+            "parent.clone3",
+            std::io::Error::last_os_error(),
+            String::new(),
+        ));
+    } else if r == 0 {
+        // SAFETY: child entry never returns.
+        unsafe { child::entry(spec) }
+    } else {
+        r as i32
+    };
+    // SAFETY: the CLONE_PIDFD out-param was filled by a successful clone3.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) };
+    Ok((pid, pidfd))
+}
+
+/// Executes a dual-sandbox interactive run (`solution` <-> `interactor`) end to
+/// end on Linux using direct kernel pipes. The GIL must be released.
+pub fn interact(
+    sol_rootfs: &Path,
+    sol_params: &ExecParams,
+    inter_rootfs: &Path,
+    inter_params: &ExecParams,
+    opts: &InteractOptions,
+) -> Result<InteractOutcome, ExecFailure> {
+    let debug = debug_enabled();
+    let hardening_off =
+        std::env::var_os("RIVER_HARDENING").is_some_and(|v| v == std::ffi::OsStr::new("off"));
+    log(
+        debug,
+        &format!(
+            "interact starting: solution={:?} interactor={:?}",
+            sol_params.executable, inter_params.executable
+        ),
+    );
+
+    let seccomp_programs: &'static [BpfProgram] = if hardening_off {
+        &[]
+    } else {
+        seccomp::cached_programs().map_err(ExecFailure::Host)?
+    };
+    let landlock_masks = if hardening_off {
+        None
+    } else {
+        landlock::cached_masks()
+    };
+
+    // 1. Direct kernel pipes: s2i (solution stdout -> interactor stdin) and
+    //    i2s (interactor stdout -> solution stdin). Both are O_CLOEXEC;
+    //    child.rs dup2s its own ends to 0/1 and marks all >= 3 CLOEXEC.
+    let (s2i_r, s2i_w) = {
+        let (r, w) = io::pipe()
+            .map_err(|e| parent_setup("parent.pipes", e, "solution->interactor".to_string()))?;
+        // SAFETY: each raw fd is wrapped exactly once, right after creation.
+        unsafe { (OwnedFd::from_raw_fd(r), OwnedFd::from_raw_fd(w)) }
+    };
+    let (i2s_r, i2s_w) = {
+        let (r, w) = io::pipe()
+            .map_err(|e| parent_setup("parent.pipes", e, "interactor->solution".to_string()))?;
+        // SAFETY: each raw fd is wrapped exactly once, right after creation.
+        unsafe { (OwnedFd::from_raw_fd(r), OwnedFd::from_raw_fd(w)) }
+    };
+
+    // 2. Prepare both sandboxes independently.
+    let sol = prepare_interact_child(
+        sol_rootfs,
+        sol_params,
+        i2s_r.as_raw_fd(),
+        s2i_w.as_raw_fd(),
+        debug,
+        seccomp_programs,
+        landlock_masks,
+    )
+    .map_err(|e| common::tag_setup_failure(InteractRole::Solution, e))?;
+
+    let inter = prepare_interact_child(
+        inter_rootfs,
+        inter_params,
+        s2i_r.as_raw_fd(),
+        i2s_w.as_raw_fd(),
+        debug,
+        seccomp_programs,
+        landlock_masks,
+    )
+    .map_err(|e| common::tag_setup_failure(InteractRole::Interactor, e))?;
+
+    // 3. Clone both children.
+    let (sol_pid, sol_pidfd) = spawn_clone3(&sol.spec)
+        .map_err(|e| common::tag_setup_failure(InteractRole::Solution, e))?;
+    let (int_pid, int_pidfd) = match spawn_clone3(&inter.spec) {
+        Ok(pair) => pair,
+        Err(e) => {
+            kill_child(sol_pid, sol_pidfd.as_raw_fd());
+            return Err(common::tag_setup_failure(InteractRole::Interactor, e));
+        }
+    };
+
+    // 4. Immediately close every child-side fd in the parent so pipe EOFs
+    //    propagate as soon as either participant exits.
+    drop(s2i_r);
+    drop(s2i_w);
+    drop(i2s_r);
+    drop(i2s_w);
+    drop(sol.sync_child);
+    drop(sol.stderr_child);
+    drop(inter.sync_child);
+    drop(inter.stderr_child);
+
+    // 5. Park both children in their respective run cgroups before "go".
+    if let Err(msg) = sol.run_cg.attach(sol_pid) {
+        kill_child(sol_pid, sol_pidfd.as_raw_fd());
+        kill_child(int_pid, int_pidfd.as_raw_fd());
+        return Err(common::tag_setup_failure(
+            InteractRole::Solution,
+            ExecFailure::Host(msg),
+        ));
+    }
+    if let Err(msg) = inter.run_cg.attach(int_pid) {
+        kill_child(sol_pid, sol_pidfd.as_raw_fd());
+        kill_child(int_pid, int_pidfd.as_raw_fd());
+        return Err(common::tag_setup_failure(
+            InteractRole::Interactor,
+            ExecFailure::Host(msg),
+        ));
+    }
+
+    // 6. Simultaneous "go" + single-thread epoll supervision.
+    let t0 = Instant::now();
+    if let Err(e) = io::write_all_fd(sol.sync_parent.as_raw_fd(), b"g") {
+        kill_child(sol_pid, sol_pidfd.as_raw_fd());
+        kill_child(int_pid, int_pidfd.as_raw_fd());
+        return Err(common::tag_setup_failure(
+            InteractRole::Solution,
+            parent_setup("parent.go", e, "sync socket".to_string()),
+        ));
+    }
+    if let Err(e) = io::write_all_fd(inter.sync_parent.as_raw_fd(), b"g") {
+        kill_child(sol_pid, sol_pidfd.as_raw_fd());
+        kill_child(int_pid, int_pidfd.as_raw_fd());
+        return Err(common::tag_setup_failure(
+            InteractRole::Interactor,
+            parent_setup("parent.go", e, "sync socket".to_string()),
+        ));
+    }
+
+    let sol_wall_ms =
+        common::effective_wall_limit_ms(sol_params.wall_time_limit_ms, opts.wall_time_limit_ms);
+    let int_wall_ms =
+        common::effective_wall_limit_ms(inter_params.wall_time_limit_ms, opts.wall_time_limit_ms);
+    let cap_deadline = |ms: u64| t0 + Duration::from_millis(ms.min(365 * 24 * 3600 * 1000));
+
+    let pair = match supervise::run_pair(
+        supervise::PairParticipant {
+            pid: sol_pid,
+            pidfd: sol_pidfd,
+            sync: sol.sync_parent,
+            stderr: sol.stderr_parent,
+            stderr_limit_bytes: sol_params.stderr_limit_bytes,
+            wall_deadline: sol_wall_ms.map(cap_deadline),
+            cgroup: sol.run_cg.clone(),
+        },
+        supervise::PairParticipant {
+            pid: int_pid,
+            pidfd: int_pidfd,
+            sync: inter.sync_parent,
+            stderr: inter.stderr_parent,
+            stderr_limit_bytes: inter_params.stderr_limit_bytes,
+            wall_deadline: int_wall_ms.map(cap_deadline),
+            cgroup: inter.run_cg.clone(),
+        },
+        t0,
+        opts.grace_period_ms,
+    ) {
+        Ok(value) => value,
+        Err(supervise::Error::Interrupted) => return Err(ExecFailure::Interrupted),
+        Err(supervise::Error::Io(msg)) => {
+            return Err(ExecFailure::Setup {
+                step: "parent.supervise",
+                errno: 0,
+                context: msg,
+            });
+        }
+    };
+
+    // 7. Reap both children and check pre-exec setup errors.
+    let sol_wait = waitpid_blocking(sol_pid);
+    let int_wait = waitpid_blocking(int_pid);
+    let total_wall_ms = t0.elapsed().as_millis() as u64;
+    let (sol_exit, sol_sig) = decode_status(sol_wait);
+    let (int_exit, int_sig) = decode_status(int_wait);
+
+    if let Some((raw_step, errno)) = pair.solution.supervised.setup_error {
+        let _ = sol.run_cg.finish();
+        let _ = inter.run_cg.finish();
+        return Err(common::tag_setup_failure(
+            InteractRole::Solution,
+            decode_setup_error(raw_step, errno, &sol_params.executable),
+        ));
+    }
+    if let Some((raw_step, errno)) = pair.interactor.supervised.setup_error {
+        let _ = sol.run_cg.finish();
+        let _ = inter.run_cg.finish();
+        return Err(common::tag_setup_failure(
+            InteractRole::Interactor,
+            decode_setup_error(raw_step, errno, &inter_params.executable),
+        ));
+    }
+
+    // 8. Finish both cgroups and classify independent verdicts.
+    let sol_metrics = sol.run_cg.finish();
+    let int_metrics = inter.run_cg.finish();
+
+    let sol_terminated_by_peer = pair.peer_killed_solution && sol_exit != Some(0);
+    let sol_peer_grace = if sol_terminated_by_peer {
+        opts.grace_period_ms
+    } else {
+        None
+    };
+
+    let sol_file_over = output_file_over(sol.work_fd.as_raw_fd(), sol_params, sol_exit);
+    let (sol_status, sol_error) = classify(
+        sol_exit,
+        sol_sig,
+        pair.solution.finished_at_ms,
+        &pair.solution.supervised,
+        &sol_metrics,
+        &sol_file_over,
+        sol_params,
+        sol_wall_ms,
+        sol_peer_grace,
+    );
+    let int_file_over = output_file_over(inter.work_fd.as_raw_fd(), inter_params, int_exit);
+    let (int_status, int_error) = classify(
+        int_exit,
+        int_sig,
+        pair.interactor.finished_at_ms,
+        &pair.interactor.supervised,
+        &int_metrics,
+        &int_file_over,
+        inter_params,
+        int_wall_ms,
+        None,
+    );
+
+    let mut sol_outcome = Outcome {
+        status: sol_status,
+        exit_code: sol_exit,
+        signal: sol_sig,
+        cpu_time_used_ms: sol_metrics.cpu_time_used_ms,
+        wall_time_used_ms: pair.solution.finished_at_ms,
+        memory_used_bytes: sol_metrics.memory_used_bytes,
+        stdout: None,
+        stderr: if sol_params.stderr_file.is_some() {
+            None
+        } else {
+            Some(pair.solution.stderr_buf)
+        },
+        files: Vec::new(),
+        error: sol_error,
+    };
+    let mut int_outcome = Outcome {
+        status: int_status,
+        exit_code: int_exit,
+        signal: int_sig,
+        cpu_time_used_ms: int_metrics.cpu_time_used_ms,
+        wall_time_used_ms: pair.interactor.finished_at_ms,
+        memory_used_bytes: int_metrics.memory_used_bytes,
+        stdout: None,
+        stderr: if inter_params.stderr_file.is_some() {
+            None
+        } else {
+            Some(pair.interactor.stderr_buf)
+        },
+        files: Vec::new(),
+        error: int_error,
+    };
+
+    // 9. copy_out for both participants; if one fails, still attach the
+    //    complete InteractOutcome so the caller keeps both ExecResults.
+    let sol_copy = io::read_copy_out(
+        sol.work_fd.as_raw_fd(),
+        &sol_params.cwd,
+        &sol_params.copy_out,
+        sol_params.copy_out_limit_bytes,
+    );
+    let int_copy = io::read_copy_out(
+        inter.work_fd.as_raw_fd(),
+        &inter_params.cwd,
+        &inter_params.copy_out,
+        inter_params.copy_out_limit_bytes,
+    );
+
+    let mut first_copy_err: Option<(InteractRole, io::CopyOutFailure)> = None;
+    match sol_copy {
+        Ok(files) => sol_outcome.files = files,
+        Err(failure) => first_copy_err = Some((InteractRole::Solution, failure)),
+    }
+    match int_copy {
+        Ok(files) => int_outcome.files = files,
+        Err(failure) => {
+            if first_copy_err.is_none() {
+                first_copy_err = Some((InteractRole::Interactor, failure));
+            }
+        }
+    }
+
+    let interact_outcome = InteractOutcome {
+        solution: sol_outcome,
+        interactor: int_outcome,
+        wall_time_used_ms: total_wall_ms,
+        first_exited: pair.first_exited,
+        solution_finished_at_ms: pair.solution.finished_at_ms,
+        interactor_finished_at_ms: pair.interactor.finished_at_ms,
+        solution_terminated_by_peer: sol_terminated_by_peer,
+    };
+
+    if let Some((role, failure)) = first_copy_err {
+        return Err(ExecFailure::InteractCopyOut {
+            role,
+            key: failure.key,
+            reason: failure.reason,
+            interact: Box::new(interact_outcome),
+        });
+    }
+
+    Ok(interact_outcome)
+}
+
+fn decode_setup_error(raw_step: u32, errno: i32, executable: &str) -> ExecFailure {
+    let (step, context) = match Step::from_raw(raw_step) {
+        Some(step @ Step::Chdir) => (step.name(), "cwd does not exist".to_string()),
+        Some(step @ Step::Execve) => (
+            step.name(),
+            format!("executable {executable:?} could not be started"),
+        ),
+        Some(step) => (step.name(), String::new()),
+        None => ("child", format!("unknown step {raw_step}")),
+    };
+    ExecFailure::Setup {
+        step,
+        errno,
+        context,
+    }
+}
+
 fn kill_child(pid: i32, pidfd: RawFd) {
     // SAFETY: pidfd_send_signal(2) with a null siginfo.
     let _ = unsafe {
@@ -613,6 +1129,7 @@ fn output_file_over(work_fd: RawFd, p: &ExecParams, exit_code: Option<i32>) -> V
     over
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify(
     exit_code: Option<i32>,
     signal: Option<i32>,
@@ -621,6 +1138,8 @@ fn classify(
     metrics: &cgroup::RunMetrics,
     file_over: &[&'static str],
     p: &ExecParams,
+    effective_wall_limit_ms: Option<u64>,
+    terminated_by_peer_grace_ms: Option<u64>,
 ) -> (String, Option<String>) {
     let mut culprits: Vec<&str> = Vec::new();
     if supervised.stdout_over {
@@ -669,7 +1188,9 @@ fn classify(
             "TLE".to_string(),
             Some(format!(
                 "wall time used {wall_time_used_ms} ms, at the wall_time_limit_ms={} deadline (killed)",
-                p.wall_time_limit_ms.unwrap_or_default()
+                effective_wall_limit_ms
+                    .or(p.wall_time_limit_ms)
+                    .unwrap_or_default()
             )),
         );
     }
@@ -687,6 +1208,17 @@ fn classify(
             Some(format!(
                 "cpu time used {} ms exceeds cpu_time_limit_ms={limit}",
                 metrics.cpu_time_used_ms
+            )),
+        );
+    }
+
+    if let Some(grace_ms) = terminated_by_peer_grace_ms
+        && exit_code != Some(0)
+    {
+        return (
+            "RE".to_string(),
+            Some(format!(
+                "killed after interactor exited (grace_period_ms={grace_ms})"
             )),
         );
     }

@@ -138,6 +138,47 @@ with River("/rootfs/python") as river:
 `*_file` was given), `files` (the `copy_out` entries whose value was `None`)
 and `error` (the human-readable reason behind any non-`AC` verdict).
 
+For dual-sandbox interactive problems (`solution` ↔ `interactor`), pass two
+`ProcessSpec` instances to `interact()`. Their `stdin`/`stdout` streams are
+connected directly with OS pipes while each runs in its own sandbox (and may
+use different `River` rootfs instances):
+
+```python
+from river import ProcessSpec, River, interact
+
+with River("/rootfs/python") as sol_river, River("/rootfs/cpp") as inter_river:
+    res = interact(
+        solution=ProcessSpec(
+            sol_river,
+            "python",
+            ["sol.py"],
+            cpu_time_limit_ms=1000,
+            wall_time_limit_ms=5000,
+            memory_limit_bytes=256 * 1024 * 1024,
+            copy_in={"sol.py": "..."},
+        ),
+        interactor=ProcessSpec(
+            inter_river,
+            "/work/interactor",
+            ["input.txt", "output.txt"],
+            cpu_time_limit_ms=2000,
+            wall_time_limit_ms=5000,
+            copy_in={"interactor": Path("interactor"), "input.txt": Path("1.in")},
+            copy_out={"output.txt": None},
+        ),
+        wall_time_limit_ms=10000,  # overall deadline (deadlock backstop)
+        grace_period_ms=500,       # kill solution if still alive after interactor exits
+    )
+    print(res.solution.status, res.interactor.status, res.first_exited)
+```
+
+`InteractResult` carries `solution`, `interactor` (`ExecResult`, with
+`stdout=None`), `wall_time_used_ms`, `first_exited`
+(`"solution" | "interactor" | None`), `solution_finished_at_ms`,
+`interactor_finished_at_ms`, and `solution_terminated_by_peer`. If either side's
+`copy_out` fails, `CopyOutError.interact_result` holds the full `InteractResult`
+so neither side's verdict is lost.
+
 Path-valued `copy_in` sources and `copy_out` destinations preserve the source
 file's three execute bits (`mode & 0o111`) in addition to its contents. Other
 permissions and metadata are not copied. For an existing `copy_out` destination,

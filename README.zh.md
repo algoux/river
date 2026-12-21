@@ -111,6 +111,39 @@ with River("/rootfs/python") as river:
 
 `ExecResult` 还带有 `stdout` / `stderr`（`bytes | None`，指定了 `*_file` 时为 `None`）、`files`（`copy_out` 中值为 `None` 的那些条目）以及 `error`（非 `AC` 判定背后的人类可读原因）。
 
+双沙箱交互题（`solution` ↔ `interactor`）可通过 `ProcessSpec` 和 `interact()` 运行：两者的 `stdin`/`stdout` 通过操作系统内核管道直连，各自运行在完全独立的沙箱中（允许绑定不同的 `River` / `rootfs`）：
+
+```python
+from river import ProcessSpec, River, interact
+
+with River("/rootfs/python") as sol_river, River("/rootfs/cpp") as inter_river:
+    res = interact(
+        solution=ProcessSpec(
+            sol_river,
+            "python",
+            ["sol.py"],
+            cpu_time_limit_ms=1000,
+            wall_time_limit_ms=5000,
+            memory_limit_bytes=256 * 1024 * 1024,
+            copy_in={"sol.py": "..."},
+        ),
+        interactor=ProcessSpec(
+            inter_river,
+            "/work/interactor",
+            ["input.txt", "output.txt"],
+            cpu_time_limit_ms=2000,
+            wall_time_limit_ms=5000,
+            copy_in={"interactor": Path("interactor"), "input.txt": Path("1.in")},
+            copy_out={"output.txt": None},
+        ),
+        wall_time_limit_ms=10000,  # 联合总墙钟上限（兜底死锁）
+        grace_period_ms=500,       # 交互器先退出后给选手的宽限期
+    )
+    print(res.solution.status, res.interactor.status, res.first_exited)
+```
+
+`InteractResult` 包含 `solution`、`interactor`（均为 `ExecResult`，且 `stdout` 为 `None`）、`wall_time_used_ms`、`first_exited`（`"solution" | "interactor" | None`）、`solution_finished_at_ms`、`interactor_finished_at_ms` 与 `solution_terminated_by_peer`。若任一方 `copy_out` 失败，抛出的 `CopyOutError.interact_result` 会保留完整的 `InteractResult`，避免丢失另一方的执行结果。
+
 `copy_in` 的 `os.PathLike` 源文件以及写入宿主路径的 `copy_out`，都会在复制内容之外保留源文件的三组执行位（`mode & 0o111`）；不会复制其他权限或元数据。覆盖已有 `copy_out` 目标时仅调整执行位；`bytes`/`str` 输入和 `copy_out=None` 仍只包含内容。
 
 判定：`AC` —— 退出码 0；`RE` —— 非零退出或被信号杀死（`signal` 指明是哪个）；`TLE` —— 墙钟时间或 CPU 预算耗尽；`MLE` —— cgroup 把整棵进程树 OOM 杀掉；`OLE` —— 输出超过上限。同时命中时按 `OLE` > `MLE` > `TLE` > `AC`/`RE` 优先。

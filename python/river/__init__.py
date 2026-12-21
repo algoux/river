@@ -5,19 +5,23 @@ See the README for a complete API example.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import KW_ONLY, dataclass
 from importlib.metadata import PackageNotFoundError, version
+from os import PathLike
 
 from river._river import (
     CgroupNotDelegatedError,
     CopyOutError,
     ExecResult,
     ExecSetupError,
+    InteractResult,
     KernelTooOldError,
     River,
     RiverError,
     RootfsError,
     UserNamespaceDeniedError,
+    interact,
     run_doctor_checks,
 )
 
@@ -27,6 +31,35 @@ try:
     __version__ = version("river-sandbox")
 except PackageNotFoundError:  # running from a source tree without an install
     __version__ = "0.0.0"
+
+
+@dataclass(frozen=True)
+class ProcessSpec:
+    """One participant in a dual-sandbox `interact()` call.
+
+    Its `stdin` and `stdout` are wired directly to the peer sandbox's pipes, so
+    those fields are omitted; `stderr`, `copy_in`/`copy_out`, and all resource
+    limits work identically to `River.exec()`.
+    """
+
+    river: River
+    executable: str | PathLike[str]
+    args: Sequence[str] = ()
+    _: KW_ONLY
+    cwd: str = "/work"
+    envs: Mapping[str, str] | None = None
+    cpu_time_limit_ms: int | None = None
+    wall_time_limit_ms: int | None = None
+    memory_limit_bytes: int | None = None
+    stderr_limit_bytes: int | None = None
+    copy_in: Mapping[str, bytes | str | PathLike[str]] | None = None
+    copy_out: Mapping[str, None | str | PathLike[str]] | None = None
+    copy_out_limit_bytes: int | None = None
+    stderr_file: str | None = None
+    proc_limit: int | None = None
+    open_file_limit: int | None = None
+    stack_limit_bytes: int | None = None
+    address_space_limit_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +115,9 @@ __all__ = [
     "doctor",
     "River",
     "ExecResult",
+    "ProcessSpec",
+    "InteractResult",
+    "interact",
     "RiverError",
     "KernelTooOldError",
     "UserNamespaceDeniedError",

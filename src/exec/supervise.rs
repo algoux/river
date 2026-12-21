@@ -18,6 +18,7 @@ use rustix::io::Errno;
 use crate::cgroup::RunCgroup;
 
 use super::SyncMsg;
+use super::common::InteractRole;
 
 // Epoll tokens; `EventData::new_u64` carries them back on every event.
 const TOKEN_PIDFD: u64 = 1;
@@ -25,6 +26,14 @@ const TOKEN_SYNC: u64 = 2;
 const TOKEN_STDOUT: u64 = 3;
 const TOKEN_STDERR: u64 = 4;
 const TOKEN_STDIN: u64 = 5;
+
+// Dual-process (`interact`) epoll tokens.
+const TOKEN_SOL_PIDFD: u64 = 10;
+const TOKEN_SOL_SYNC: u64 = 11;
+const TOKEN_SOL_STDERR: u64 = 12;
+const TOKEN_INT_PIDFD: u64 = 20;
+const TOKEN_INT_SYNC: u64 = 21;
+const TOKEN_INT_STDERR: u64 = 22;
 
 /// Everything supervise owns for one run; dropping it closes every fd still
 /// held (closing the stdin write end is what signals EOF to the sandbox).
@@ -288,6 +297,320 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
             stdout_buf,
             stderr_buf,
         )
+    })
+}
+
+/// One participant in a dual-sandbox `interact()` supervision loop.
+pub struct PairParticipant {
+    pub pid: i32,
+    pub pidfd: OwnedFd,
+    pub sync: OwnedFd,
+    /// Parent read end of stderr pipe; `None` when `stderr_file` is used.
+    pub stderr: Option<OwnedFd>,
+    pub stderr_limit_bytes: Option<u64>,
+    /// Effective wall-clock deadline (`min(own, overall)`).
+    pub wall_deadline: Option<Instant>,
+    pub cgroup: Arc<RunCgroup>,
+}
+
+/// Per-participant outcome returned by [`run_pair`].
+pub struct ParticipantSupervised {
+    pub supervised: Supervised,
+    pub stderr_buf: Vec<u8>,
+    pub finished_at_ms: u64,
+}
+
+/// Combined outcome of [`run_pair`].
+pub struct PairSupervised {
+    pub solution: ParticipantSupervised,
+    pub interactor: ParticipantSupervised,
+    pub first_exited: Option<InteractRole>,
+    pub peer_killed_solution: bool,
+}
+
+struct ParticipantState {
+    stderr_buf: Vec<u8>,
+    stderr_total: u64,
+    setup_error: Option<(u32, i32)>,
+    pid_exited: bool,
+    finished_at_ms: u64,
+    sync_done: bool,
+    stderr_eof: bool,
+    wall_fired: bool,
+    output_killed: bool,
+    stderr_over: bool,
+}
+
+impl ParticipantState {
+    fn new(has_stderr: bool) -> Self {
+        Self {
+            stderr_buf: Vec::new(),
+            stderr_total: 0,
+            setup_error: None,
+            pid_exited: false,
+            finished_at_ms: 0,
+            sync_done: false,
+            stderr_eof: !has_stderr,
+            wall_fired: false,
+            output_killed: false,
+            stderr_over: false,
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.pid_exited && self.sync_done && self.stderr_eof
+    }
+
+    fn into_outcome(self) -> ParticipantSupervised {
+        ParticipantSupervised {
+            supervised: Supervised {
+                setup_error: self.setup_error,
+                wall_timeout: self.wall_fired,
+                stdout_over: false,
+                stderr_over: self.stderr_over,
+            },
+            stderr_buf: self.stderr_buf,
+            finished_at_ms: self.finished_at_ms,
+        }
+    }
+}
+
+/// Runs a single-threaded epoll loop supervising both `solution` and
+/// `interactor` concurrently.
+pub fn run_pair(
+    sol: PairParticipant,
+    inter: PairParticipant,
+    t0: Instant,
+    grace_period_ms: Option<u64>,
+) -> Result<PairSupervised, Error> {
+    let epfd = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(io_fail("epoll_create"))?;
+    let add = |fd: &OwnedFd, token: u64| {
+        epoll::add(
+            &epfd,
+            fd.as_fd(),
+            epoll::EventData::new_u64(token),
+            epoll::EventFlags::IN,
+        )
+    };
+    add(&sol.pidfd, TOKEN_SOL_PIDFD).map_err(io_fail("epoll add solution pidfd"))?;
+    add(&sol.sync, TOKEN_SOL_SYNC).map_err(io_fail("epoll add solution sync"))?;
+    if let Some(fd) = &sol.stderr {
+        add(fd, TOKEN_SOL_STDERR).map_err(io_fail("epoll add solution stderr"))?;
+    }
+    add(&inter.pidfd, TOKEN_INT_PIDFD).map_err(io_fail("epoll add interactor pidfd"))?;
+    add(&inter.sync, TOKEN_INT_SYNC).map_err(io_fail("epoll add interactor sync"))?;
+    if let Some(fd) = &inter.stderr {
+        add(fd, TOKEN_INT_STDERR).map_err(io_fail("epoll add interactor stderr"))?;
+    }
+
+    let mut sol_state = ParticipantState::new(sol.stderr.is_some());
+    let mut int_state = ParticipantState::new(inter.stderr.is_some());
+    let mut first_exited: Option<InteractRole> = None;
+    let mut grace_deadline: Option<Instant> = None;
+    let mut peer_killed_solution = false;
+    let mut setup_aborted = false;
+    let mut events = epoll::EventVec::with_capacity(12);
+    let mut last_signal_check = Instant::now();
+
+    let result = loop {
+        let now = Instant::now();
+        let mut timeout: i64 = 100;
+
+        // Check individual/overall wall deadlines first so a genuine TLE is
+        // never misclassified as a peer kill.
+        if let Some(deadline) = sol.wall_deadline
+            && !sol_state.wall_fired
+            && !sol_state.pid_exited
+        {
+            if now >= deadline {
+                sol_state.wall_fired = true;
+                sol.cgroup.kill();
+            } else {
+                timeout = timeout.min((deadline - now).as_millis() as i64);
+            }
+        }
+        if let Some(deadline) = inter.wall_deadline
+            && !int_state.wall_fired
+            && !int_state.pid_exited
+        {
+            if now >= deadline {
+                int_state.wall_fired = true;
+                inter.cgroup.kill();
+            } else {
+                timeout = timeout.min((deadline - now).as_millis() as i64);
+            }
+        }
+        if let Some(deadline) = grace_deadline
+            && !peer_killed_solution
+            && !sol_state.wall_fired
+            && !sol_state.pid_exited
+        {
+            if now >= deadline {
+                peer_killed_solution = true;
+                sol.cgroup.kill();
+            } else {
+                timeout = timeout.min((deadline - now).as_millis() as i64);
+            }
+        }
+
+        match epoll::wait(&epfd, &mut events, timeout.clamp(0, 100) as libc::c_int) {
+            Ok(()) => {}
+            Err(Errno::INTR) => {}
+            Err(e) => break Err(Error::Io(format!("epoll_wait: {e}"))),
+        }
+
+        let mut failure: Option<Error> = None;
+        for event in &events {
+            if failure.is_some() {
+                break;
+            }
+            match event.data.u64() {
+                TOKEN_SOL_PIDFD => {
+                    sol_state.pid_exited = true;
+                    sol_state.finished_at_ms = t0.elapsed().as_millis() as u64;
+                    if first_exited.is_none() {
+                        first_exited = Some(InteractRole::Solution);
+                    }
+                    let _ = epoll::delete(&epfd, sol.pidfd.as_fd());
+                }
+                TOKEN_INT_PIDFD => {
+                    int_state.pid_exited = true;
+                    int_state.finished_at_ms = t0.elapsed().as_millis() as u64;
+                    if first_exited.is_none() {
+                        first_exited = Some(InteractRole::Interactor);
+                    }
+                    let _ = epoll::delete(&epfd, inter.pidfd.as_fd());
+                }
+                TOKEN_SOL_SYNC => {
+                    let mut msg = SyncMsg { step: 0, errno: 0 };
+                    let n = read_sync(sol.sync.as_raw_fd(), &mut msg);
+                    if n == std::mem::size_of::<SyncMsg>() {
+                        sol_state.setup_error = Some((msg.step, msg.errno));
+                    }
+                    sol_state.sync_done = true;
+                    let _ = epoll::delete(&epfd, sol.sync.as_fd());
+                }
+                TOKEN_INT_SYNC => {
+                    let mut msg = SyncMsg { step: 0, errno: 0 };
+                    let n = read_sync(inter.sync.as_raw_fd(), &mut msg);
+                    if n == std::mem::size_of::<SyncMsg>() {
+                        int_state.setup_error = Some((msg.step, msg.errno));
+                    }
+                    int_state.sync_done = true;
+                    let _ = epoll::delete(&epfd, inter.sync.as_fd());
+                }
+                TOKEN_SOL_STDERR => {
+                    let fd = sol.stderr.as_ref().unwrap();
+                    match drain(
+                        fd.as_raw_fd(),
+                        &mut sol_state.stderr_buf,
+                        sol.stderr_limit_bytes,
+                        &mut sol_state.stderr_total,
+                    ) {
+                        Ok(true) => {
+                            sol_state.stderr_eof = true;
+                            let _ = epoll::delete(&epfd, fd.as_fd());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failure = Some(Error::Io(format!("solution stderr read: {e}")));
+                        }
+                    }
+                }
+                TOKEN_INT_STDERR => {
+                    let fd = inter.stderr.as_ref().unwrap();
+                    match drain(
+                        fd.as_raw_fd(),
+                        &mut int_state.stderr_buf,
+                        inter.stderr_limit_bytes,
+                        &mut int_state.stderr_total,
+                    ) {
+                        Ok(true) => {
+                            int_state.stderr_eof = true;
+                            let _ = epoll::delete(&epfd, fd.as_fd());
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failure = Some(Error::Io(format!("interactor stderr read: {e}")));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = failure {
+            break Err(e);
+        }
+
+        // If either child failed before execve, abort the peer immediately so
+        // it cannot hang waiting on the interactive pipes.
+        if !setup_aborted && (sol_state.setup_error.is_some() || int_state.setup_error.is_some()) {
+            setup_aborted = true;
+            sol.cgroup.kill();
+            inter.cgroup.kill();
+        }
+
+        // Start (or immediately trigger) the solution grace period once the
+        // interactor has exited while the solution is still alive.
+        if int_state.pid_exited
+            && !sol_state.pid_exited
+            && grace_deadline.is_none()
+            && !peer_killed_solution
+            && !sol_state.wall_fired
+            && let Some(grace_ms) = grace_period_ms
+        {
+            if grace_ms == 0 {
+                peer_killed_solution = true;
+                sol.cgroup.kill();
+            } else {
+                grace_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
+            }
+        }
+
+        // Per-participant stderr OLE check.
+        if !sol_state.output_killed
+            && sol
+                .stderr_limit_bytes
+                .is_some_and(|l| sol_state.stderr_total > l)
+        {
+            sol_state.stderr_over = true;
+            sol_state.output_killed = true;
+            sol.cgroup.kill();
+        }
+        if !int_state.output_killed
+            && inter
+                .stderr_limit_bytes
+                .is_some_and(|l| int_state.stderr_total > l)
+        {
+            int_state.stderr_over = true;
+            int_state.output_killed = true;
+            inter.cgroup.kill();
+        }
+
+        if sol_state.done() && int_state.done() {
+            break Ok(());
+        }
+
+        if events.is_empty() || last_signal_check.elapsed() >= SIGNAL_CHECK_INTERVAL {
+            last_signal_check = Instant::now();
+            if Python::attach(|py| py.check_signals()).is_err() {
+                break Err(Error::Interrupted);
+            }
+        }
+    };
+
+    if result.is_err() {
+        sol.cgroup.kill();
+        inter.cgroup.kill();
+        reap(sol.pid);
+        reap(inter.pid);
+    }
+
+    result.map(|_| PairSupervised {
+        solution: sol_state.into_outcome(),
+        interactor: int_state.into_outcome(),
+        first_exited,
+        peer_killed_solution,
     })
 }
 

@@ -15,7 +15,8 @@ mod _river {
     #[pymodule_export]
     use super::api::{
         _seccomp_table, CgroupNotDelegatedError, CopyOutError, ExecResult, ExecSetupError,
-        KernelTooOldError, River, RiverError, RootfsError, UserNamespaceDeniedError,
+        InteractResult, KernelTooOldError, River, RiverError, RootfsError,
+        UserNamespaceDeniedError, interact,
     };
 
     #[pymodule_export]

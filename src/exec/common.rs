@@ -76,8 +76,86 @@ pub enum ExecFailure {
         reason: String,
         result: Box<Outcome>,
     },
+    /// A copy_out entry could not be retrieved during `interact()`
+    /// (→ `CopyOutError`, with `.result` set to the failing participant's
+    /// `ExecResult` and `.interact_result` set to the full `InteractResult`).
+    InteractCopyOut {
+        role: InteractRole,
+        key: String,
+        reason: String,
+        interact: Box<InteractOutcome>,
+    },
     /// A pending Python signal (usually Ctrl-C) interrupted the run.
     Interrupted,
+}
+
+/// Which participant in a dual-sandbox interactive run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractRole {
+    Solution,
+    Interactor,
+}
+
+impl InteractRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InteractRole::Solution => "solution",
+            InteractRole::Interactor => "interactor",
+        }
+    }
+}
+
+/// Top-level options for `interact()`.
+pub struct InteractOptions {
+    pub wall_time_limit_ms: Option<u64>,
+    pub grace_period_ms: Option<u64>,
+}
+
+/// Plain result of one `interact()` call, still GIL-free; `api.rs` wraps it.
+pub struct InteractOutcome {
+    pub solution: Outcome,
+    pub interactor: Outcome,
+    pub wall_time_used_ms: u64,
+    pub first_exited: Option<InteractRole>,
+    pub solution_finished_at_ms: u64,
+    pub interactor_finished_at_ms: u64,
+    pub solution_terminated_by_peer: bool,
+}
+
+/// Effective wall-clock limit combining a participant's own limit and the
+/// overall interaction limit.
+pub fn effective_wall_limit_ms(own_ms: Option<u64>, overall_ms: Option<u64>) -> Option<u64> {
+    match (own_ms, overall_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Prefix a setup error with the offending participant role so callers can tell
+/// whether `solution` or `interactor` failed to start.
+pub fn tag_setup_failure(role: InteractRole, err: ExecFailure) -> ExecFailure {
+    let prefix = role.as_str();
+    match err {
+        ExecFailure::Setup {
+            step,
+            errno,
+            context,
+        } => ExecFailure::Setup {
+            step,
+            errno,
+            context: if context.is_empty() {
+                prefix.to_string()
+            } else {
+                format!("{prefix}: {context}")
+            },
+        },
+        ExecFailure::Rootfs(msg) => ExecFailure::Rootfs(format!("{prefix}: {msg}")),
+        ExecFailure::BadParams(msg) => ExecFailure::BadParams(format!("{prefix}: {msg}")),
+        ExecFailure::Host(msg) => ExecFailure::Host(format!("{prefix}: {msg}")),
+        other => other,
+    }
 }
 
 /// Plain result of one run, still GIL-free; `api.rs` wraps it.
@@ -472,11 +550,13 @@ pub struct VerdictInput<'a> {
     pub cpu_time_used_ms: u64,
     pub memory_used_bytes: u64,
     pub wall_timeout: bool,
+    pub wall_limit_ms: Option<u64>,
     pub cpu_timeout: bool,
     pub oom_kill: bool,
     pub stdout_over: bool,
     pub stderr_over: bool,
     pub file_over: &'a [&'static str],
+    pub terminated_by_peer_grace_ms: Option<u64>,
 }
 
 /// Verdict classification shared by Windows and macOS backends
@@ -532,7 +612,7 @@ pub fn classify_verdict(v: &VerdictInput<'_>, p: &ExecParams) -> (String, Option
             Some(format!(
                 "wall time used {} ms, at the wall_time_limit_ms={} deadline (killed)",
                 v.wall_time_used_ms,
-                p.wall_time_limit_ms.unwrap_or_default()
+                v.wall_limit_ms.or(p.wall_time_limit_ms).unwrap_or_default()
             )),
         );
     }
@@ -557,6 +637,17 @@ pub fn classify_verdict(v: &VerdictInput<'_>, p: &ExecParams) -> (String, Option
             Some(format!(
                 "cpu time used {} ms exceeds cpu_time_limit_ms={limit}",
                 v.cpu_time_used_ms
+            )),
+        );
+    }
+
+    if let Some(grace_ms) = v.terminated_by_peer_grace_ms
+        && v.exit_code != Some(0)
+    {
+        return (
+            "RE".to_string(),
+            Some(format!(
+                "killed after interactor exited (grace_period_ms={grace_ms})"
             )),
         );
     }
