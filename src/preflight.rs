@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -36,10 +37,8 @@ const WORKDIR_FIX: &str =
 #[pyfunction]
 pub fn run_doctor_checks(raise_on_fail: bool) -> PyResult<Vec<Check>> {
     let checks = all_checks();
-    if raise_on_fail {
-        if let Some(failed) = checks.iter().find(|c| !c.1) {
-            return Err(error_for(failed));
-        }
+    if raise_on_fail && let Some(failed) = checks.iter().find(|c| !c.1) {
+        return Err(error_for(failed));
     }
     Ok(checks)
 }
@@ -195,12 +194,13 @@ fn check_apparmor() -> Check {
 }
 
 fn check_userns_probe() -> Check {
-    match probe_userns() {
+    static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
+    match PROBE.get_or_init(probe_userns) {
         Ok(()) => ok(
             "userns.probe",
             "unshare(CLONE_NEWUSER) succeeded in a forked child".to_string(),
         ),
-        Err(e) => fail("userns.probe", e, USERNS_FIX),
+        Err(e) => fail("userns.probe", e.clone(), USERNS_FIX),
     }
 }
 
@@ -277,6 +277,16 @@ fn check_workdir() -> Check {
             format!("{} (sandbox /work directories live here)", p.display()),
         ),
         Err(e) => fail("workdir", e, WORKDIR_FIX),
+    }
+}
+
+/// Cached `workdir_base()` for the hot `exec()` path so we avoid `mkdir`,
+/// `stat` and `chmod` on every run.
+pub fn cached_workdir_base() -> Result<&'static Path, String> {
+    static BASE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match BASE.get_or_init(workdir_base) {
+        Ok(p) => Ok(p.as_path()),
+        Err(e) => Err(e.clone()),
     }
 }
 

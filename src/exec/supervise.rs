@@ -9,7 +9,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pyo3::Python;
 use rustix::event::epoll;
@@ -71,6 +71,10 @@ pub enum Error {
     Io(String),
 }
 
+/// Minimum interval between `py.check_signals()` GIL acquisitions when the
+/// epoll loop is busy draining high-throughput pipes.
+const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Runs the loop until the sandbox child and every pipe have gone quiet.
 /// Returns the collected `(stdout, stderr)`.
 pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
@@ -124,6 +128,7 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
         &[]
     };
     let mut events = epoll::EventVec::with_capacity(8);
+    let mut last_signal_check = Instant::now();
 
     let result = loop {
         // The timeout is the shorter of the Ctrl-C checkpoint and the
@@ -254,10 +259,13 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
             break Ok(());
         }
 
-        // Ctrl-C checkpoint: every wakeup checks for pending
-        // Python signals; on error the child is killed and reaped below.
-        if Python::attach(|py| py.check_signals()).is_err() {
-            break Err(Error::Interrupted);
+        // Ctrl-C checkpoint: check on idle wakeups or at most every 50 ms so
+        // high-throughput pipe reads do not contend on the GIL every 64 KiB.
+        if events.is_empty() || last_signal_check.elapsed() >= SIGNAL_CHECK_INTERVAL {
+            last_signal_check = Instant::now();
+            if Python::attach(|py| py.check_signals()).is_err() {
+                break Err(Error::Interrupted);
+            }
         }
     };
 

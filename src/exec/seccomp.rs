@@ -33,6 +33,7 @@
 //! `RIVER_HARDENING=off` installs neither.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -133,8 +134,8 @@ pub const ALLOWED: &[(&str, libc::c_long)] = syscalls![
     SYS_sched_getparam, SYS_sched_setparam, SYS_sched_getscheduler,
     SYS_sched_setscheduler, SYS_sched_get_priority_max, SYS_sched_get_priority_min,
     SYS_sched_rr_get_interval, SYS_sched_getattr, SYS_sched_setattr,
-    // sockets; the family rule is on `socket` itself
-    SYS_socket, SYS_socketpair, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
+    // sockets; `socket` itself carries argument rules in `build_programs`
+    SYS_socketpair, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
     SYS_connect, SYS_sendto, SYS_recvfrom, SYS_sendmsg, SYS_recvmsg,
     SYS_sendmmsg, SYS_recvmmsg, SYS_shutdown, SYS_getsockname, SYS_getpeername,
     SYS_setsockopt, SYS_getsockopt,
@@ -160,6 +161,16 @@ const CLONE_NS_FLAGS: [u64; 9] = [
     // CLONE_INTO_CGROUP from <linux/sched.h>; libc's gnu binding does not fit c_int.
     0x2000_0000_0000,
 ];
+
+/// Cached compiled BPF programs: the seccomp allowlist is process-invariant,
+/// so compiling it once avoids rebuilding the 250-rule filter on every `exec()`.
+pub fn cached_programs() -> Result<&'static [BpfProgram], String> {
+    static PROGRAMS: OnceLock<Result<Vec<BpfProgram>, String>> = OnceLock::new();
+    match PROGRAMS.get_or_init(build_programs) {
+        Ok(programs) => Ok(programs.as_slice()),
+        Err(e) => Err(e.clone()),
+    }
+}
 
 /// Compiles the child's BPF programs in install order (see the module
 /// docs). Runs in the parent; the result travels in `ChildSpec`.
@@ -265,10 +276,10 @@ fn cond(op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
 fn guard_x32(program: BpfProgram) -> BpfProgram {
     // The cBPF opcodes for four instructions (<linux/bpf_common.h>);
     // seccompiler's are private.
-    const LD_W_ABS: u16 = 0x00 | 0x00 | 0x20; // BPF_LD | BPF_W | BPF_ABS
-    const ALU_AND_K: u16 = 0x04 | 0x50 | 0x00; // BPF_ALU | BPF_AND | BPF_K
-    const JMP_JEQ_K: u16 = 0x05 | 0x10 | 0x00; // BPF_JMP | BPF_JEQ | BPF_K
-    const RET_K: u16 = 0x06 | 0x00; // BPF_RET | BPF_K
+    const LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const ALU_AND_K: u16 = 0x54; // BPF_ALU | BPF_AND | BPF_K
+    const JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const RET_K: u16 = 0x06; // BPF_RET | BPF_K
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     let mut out = vec![
         sock_filter {
@@ -612,5 +623,22 @@ mod tests {
         for (name, nr) in table() {
             assert!((0..0x4000_0000).contains(&nr), "{name} = {nr}");
         }
+    }
+
+    #[test]
+    fn table_has_no_duplicates() {
+        let entries = table();
+        let names: BTreeSet<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        let numbers: BTreeSet<i64> = entries.iter().map(|(_, nr)| *nr).collect();
+        assert_eq!(
+            names.len(),
+            entries.len(),
+            "duplicate syscall names in table()"
+        );
+        assert_eq!(
+            numbers.len(),
+            entries.len(),
+            "duplicate syscall numbers in table()"
+        );
     }
 }

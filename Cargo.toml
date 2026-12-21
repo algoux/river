@@ -15,15 +15,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 libc = "0.2"
-rustix = { version = "0.38", features = [
-    "mount",
-    "thread",
-    "process",
-    "fs",
-    "event",
-    "system",
-    "time",
-] }
+rustix = { version = "0.38", features = ["event"] }
 seccompiler = "0.5"
 landlock = "0.4"
-caps = "0.5"

@@ -76,6 +76,15 @@ fn host_path(work_dir: &Path, sandbox: &Path) -> PathBuf {
     work_dir.join(sandbox.strip_prefix("/work").unwrap())
 }
 
+/// Updates only the destination's execute bits (`0o111`) to match `source_mode`,
+/// operating directly on the open file descriptor.
+fn set_exec_bits(file: &File, source_mode: u32) -> io::Result<()> {
+    let mut permissions = file.metadata()?.permissions();
+    let mode = (permissions.mode() & !0o111) | (source_mode & 0o111);
+    permissions.set_mode(mode);
+    file.set_permissions(permissions)
+}
+
 /// Writes content and, when supplied, makes only the destination's execute
 /// bits match the source. Operating on the open fd keeps the metadata and
 /// permission changes on the same file as the write.
@@ -83,10 +92,7 @@ fn write_with_exec_bits(path: &Path, data: &[u8], source_mode: Option<u32>) -> i
     let mut file = File::create(path)?;
     file.write_all(data)?;
     if let Some(source_mode) = source_mode {
-        let mut permissions = file.metadata()?.permissions();
-        let mode = (permissions.mode() & !0o111) | (source_mode & 0o111);
-        permissions.set_mode(mode);
-        file.set_permissions(permissions)?;
+        set_exec_bits(&file, source_mode)?;
     }
     Ok(())
 }
@@ -115,11 +121,12 @@ pub fn write_copy_in(
                 let source_meta = source.metadata().map_err(|e| {
                     format!("copy_in {key:?}: cannot inspect {}: {e}", src.display())
                 })?;
-                let mut data = Vec::with_capacity(source_meta.len() as usize);
-                source
-                    .read_to_end(&mut data)
-                    .map_err(|e| format!("copy_in {key:?}: cannot read {}: {e}", src.display()))?;
-                write_with_exec_bits(&host, &data, Some(source_meta.permissions().mode()))
+                let mut dest = File::create(&host).map_err(|e| {
+                    format!("copy_in {key:?}: cannot write {}: {e}", host.display())
+                })?;
+                io::copy(&mut source, &mut dest)
+                    .map_err(|e| format!("copy_in {key:?}: cannot copy {}: {e}", src.display()))?;
+                set_exec_bits(&dest, source_meta.permissions().mode())
                     .map_err(|e| format!("copy_in {key:?}: cannot write {}: {e}", host.display()))
             }
         }?;
@@ -221,15 +228,15 @@ impl CopyOutFailure {
 struct PendingHostWrite {
     key: String,
     dest: String,
-    data: Vec<u8>,
+    file: File,
     source_mode: u32,
 }
 
 /// Retrieves every copy_out entry: `None` values land in `r.files[key]`,
 /// host paths receive the content and source execute bits. Every entry is
-/// read first and host destinations are written only once all reads succeed,
-/// so a read failure leaves host files untouched; the first failing entry
-/// aborts the collection.
+/// opened and validated first, and host destinations are written only once
+/// all validations (and in-memory reads) succeed, so a failure leaves host
+/// files untouched; the first failing entry aborts the collection.
 pub fn read_copy_out(
     work_fd: RawFd,
     cwd: &str,
@@ -252,49 +259,51 @@ pub fn read_copy_out(
                 "is not a regular file".to_string(),
             ));
         }
-        if let Some(limit) = limit {
-            if meta.len() > limit {
-                return Err(CopyOutFailure::new(
-                    key,
-                    format!(
-                        "is {} bytes, above copy_out_limit_bytes={limit}",
-                        meta.len()
-                    ),
-                ));
-            }
-        }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut data)
-            .map_err(|e| CopyOutFailure::new(key, format!("cannot be read: {e}")))?;
-        // Nothing else is alive in the tree, but the size check is free.
-        if let Some(limit) = limit {
-            if data.len() as u64 > limit {
-                return Err(CopyOutFailure::new(
-                    key,
-                    format!(
-                        "is {} bytes, above copy_out_limit_bytes={limit}",
-                        data.len()
-                    ),
-                ));
-            }
+        if let Some(limit) = limit
+            && meta.len() > limit
+        {
+            return Err(CopyOutFailure::new(
+                key,
+                format!(
+                    "is {} bytes, above copy_out_limit_bytes={limit}",
+                    meta.len()
+                ),
+            ));
         }
         match dest {
-            None => files.push((key.clone(), data)),
+            None => {
+                let mut data = Vec::with_capacity(meta.len() as usize);
+                file.read_to_end(&mut data)
+                    .map_err(|e| CopyOutFailure::new(key, format!("cannot be read: {e}")))?;
+                // Nothing else is alive in the tree, but the size check is free.
+                if let Some(limit) = limit
+                    && data.len() as u64 > limit
+                {
+                    return Err(CopyOutFailure::new(
+                        key,
+                        format!(
+                            "is {} bytes, above copy_out_limit_bytes={limit}",
+                            data.len()
+                        ),
+                    ));
+                }
+                files.push((key.clone(), data));
+            }
             Some(dest) => host_writes.push(PendingHostWrite {
                 key: key.clone(),
                 dest: dest.clone(),
-                data,
+                file,
                 source_mode: meta.permissions().mode(),
             }),
         }
     }
-    for pending in host_writes {
-        write_with_exec_bits(
-            Path::new(&pending.dest),
-            &pending.data,
-            Some(pending.source_mode),
-        )
-        .map_err(|e| {
+    for mut pending in host_writes {
+        let copy_res = (|| -> io::Result<()> {
+            let mut out = File::create(Path::new(&pending.dest))?;
+            io::copy(&mut pending.file, &mut out)?;
+            set_exec_bits(&out, pending.source_mode)
+        })();
+        copy_res.map_err(|e| {
             CopyOutFailure::new(
                 &pending.key,
                 format!("cannot be written to {}: {e}", pending.dest),

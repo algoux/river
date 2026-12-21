@@ -188,18 +188,19 @@ impl RunCgroup {
         ));
         fs::create_dir(&dir)
             .map_err(|e| format!("cannot create run cgroup {}: {e}", dir.display()))?;
-        if let Some(bytes) = knobs.memory_limit_bytes {
-            write_knob(&dir, "memory.max", &bytes.to_string())?;
-            write_knob(&dir, "memory.swap.max", "0")?;
-            write_knob(&dir, "memory.oom.group", "1")?;
-        }
-        if let Some(pids) = knobs.proc_limit {
-            write_knob(&dir, "pids.max", &pids.to_string())?;
-        }
-        Ok(RunCgroup {
+        let cg = RunCgroup {
             dir,
             finished: AtomicBool::new(false),
-        })
+        };
+        if let Some(bytes) = knobs.memory_limit_bytes {
+            write_knob(&cg.dir, "memory.max", &bytes.to_string())?;
+            write_knob(&cg.dir, "memory.swap.max", "0")?;
+            write_knob(&cg.dir, "memory.oom.group", "1")?;
+        }
+        if let Some(pids) = knobs.proc_limit {
+            write_knob(&cg.dir, "pids.max", &pids.to_string())?;
+        }
+        Ok(cg)
     }
 
     /// The cgroup's path, for logging and diagnostics.
@@ -254,18 +255,16 @@ impl RunCgroup {
             .ok()
             .and_then(|s| {
                 s.lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .and_then(|usec| usec.parse::<u64>().ok())
+                    .find_map(|l| l.strip_prefix("usage_usec "))
+                    .and_then(|usec| usec.trim().parse::<u64>().ok())
             })
             .map_or(0, |usec| usec.div_ceil(1000));
         let memory_used_bytes = read_trim(&self.dir.join("memory.peak"))
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        let oom_kill = read_trim(&self.dir.join("memory.events")).map_or(false, |text| {
-            oom_event(&text, "oom_kill") || oom_event(&text, "oom_group_kill")
-        });
+        let oom_kill = read_trim(&self.dir.join("memory.events"))
+            .is_ok_and(|text| oom_event(&text, "oom_kill") || oom_event(&text, "oom_group_kill"));
         self.finished.store(true, Ordering::Release);
         let _ = fs::remove_dir(&self.dir);
         RunMetrics {

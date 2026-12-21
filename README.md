@@ -100,7 +100,7 @@ with River("/rootfs/python") as river:
         args=["-c", "print('Hello, World!')"],
         cwd="/work",                       # sandbox-absolute working directory
         envs={                             # Mapping[str, str]; None -> meta.json envs
-            "PATH": "/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH": "/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin",
         },
         cpu_time_limit_ms=1000,            # RLIMIT_CPU + cpu.stat verdict
         wall_time_limit_ms=2000,          # cgroup.kill at the deadline

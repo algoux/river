@@ -8,6 +8,7 @@
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::OnceLock;
 
 use landlock::{ABI, Access, AccessFs, BitFlags};
 
@@ -59,6 +60,13 @@ pub fn probe_abi() -> io::Result<u32> {
     } else {
         Ok(r as u32)
     }
+}
+
+/// Process-wide cached masks: the kernel's Landlock ABI does not change
+/// under a running process.
+pub fn cached_masks() -> Option<Masks> {
+    static MASKS: OnceLock<Option<Masks>> = OnceLock::new();
+    *MASKS.get_or_init(compute_masks)
 }
 
 /// Masks for the running kernel; `None` when Landlock is unavailable (ABI 0,

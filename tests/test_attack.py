@@ -499,3 +499,28 @@ def test_copy_out_symlinked_directory_does_not_leak_host_files(river_):
             copy_out={"etc/passwd": None},
         )
     assert info.value.result.status == "AC"
+
+
+def test_inheritable_host_fd_does_not_leak_into_sandbox(river_, tmp_path):
+    # A host fd marked inheritable (no O_CLOEXEC) must be closed across execve
+    # by close_range(3, ~0, CLOSE_RANGE_CLOEXEC), so the sandboxed program
+    # cannot read it.
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret-host-data")
+    fd = os.open(secret, os.O_RDONLY)
+    try:
+        os.set_inheritable(fd, True)
+        result = py(
+            river_,
+            f"import errno, os\n"
+            f"try:\n"
+            f"    os.read({fd}, 64)\n"
+            f"    print('leaked')\n"
+            f"except OSError as e:\n"
+            f"    assert e.errno == errno.EBADF, e\n"
+            f"    print('closed')\n",
+        )
+        assert result.status == "AC", (result.stdout, result.stderr, result.error)
+        assert result.stdout == b"closed\n"
+    finally:
+        os.close(fd)

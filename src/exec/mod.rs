@@ -50,16 +50,16 @@ pub enum Step {
     NetLo = 13,
     RlimitCpu = 14,
     RlimitFsize = 15,
-    RlimitNproc = 16,
-    RlimitNofile = 17,
-    RlimitStack = 18,
-    RlimitAs = 19,
-    Caps = 20,
-    Nnp = 21,
-    Landlock = 22,
-    Seccomp = 23,
-    Chdir = 24,
-    Stdio = 25,
+    RlimitNofile = 16,
+    RlimitStack = 17,
+    RlimitAs = 18,
+    Caps = 19,
+    Nnp = 20,
+    Landlock = 21,
+    Seccomp = 22,
+    Chdir = 23,
+    Stdio = 24,
+    CloseFds = 25,
     Execve = 26,
 }
 
@@ -82,16 +82,16 @@ impl Step {
             13 => Step::NetLo,
             14 => Step::RlimitCpu,
             15 => Step::RlimitFsize,
-            16 => Step::RlimitNproc,
-            17 => Step::RlimitNofile,
-            18 => Step::RlimitStack,
-            19 => Step::RlimitAs,
-            20 => Step::Caps,
-            21 => Step::Nnp,
-            22 => Step::Landlock,
-            23 => Step::Seccomp,
-            24 => Step::Chdir,
-            25 => Step::Stdio,
+            16 => Step::RlimitNofile,
+            17 => Step::RlimitStack,
+            18 => Step::RlimitAs,
+            19 => Step::Caps,
+            20 => Step::Nnp,
+            21 => Step::Landlock,
+            22 => Step::Seccomp,
+            23 => Step::Chdir,
+            24 => Step::Stdio,
+            25 => Step::CloseFds,
             26 => Step::Execve,
             _ => return None,
         })
@@ -115,7 +115,6 @@ impl Step {
             Step::NetLo => "child.net.lo",
             Step::RlimitCpu => "child.rlimit.cpu",
             Step::RlimitFsize => "child.rlimit.fsize",
-            Step::RlimitNproc => "child.rlimit.nproc",
             Step::RlimitNofile => "child.rlimit.nofile",
             Step::RlimitStack => "child.rlimit.stack",
             Step::RlimitAs => "child.rlimit.as",
@@ -125,6 +124,7 @@ impl Step {
             Step::Seccomp => "child.seccomp",
             Step::Chdir => "child.chdir",
             Step::Stdio => "child.stdio",
+            Step::CloseFds => "child.close_fds",
             Step::Execve => "child.execve",
         }
     }
@@ -182,7 +182,6 @@ pub struct RlimitSpec {
     /// `max(stdout_limit, stderr_limit)` over the streams bound to files —
     /// the kernel backstop for file OLE and the /work fill guard.
     pub fsize: Option<libc::rlim_t>,
-    pub nproc: Option<libc::rlim_t>,
     pub nofile: Option<libc::rlim_t>,
     pub stack: Option<libc::rlim_t>,
     pub as_bytes: Option<libc::rlim_t>,
@@ -225,7 +224,7 @@ pub struct ChildSpec {
     pub stderr_pipe_w: RawFd,
     /// Installed in order, stacked — the order matters, see
     /// `seccomp::build_programs`; empty = no seccomp (`RIVER_HARDENING=off`).
-    pub seccomp_programs: Vec<BpfProgram>,
+    pub seccomp_programs: &'static [BpfProgram],
     /// `None` = Landlock unavailable or `RIVER_HARDENING=off`.
     pub landlock_masks: Option<landlock::Masks>,
     /// The rlimits; only the `Some` entries are applied.
@@ -319,7 +318,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     );
 
     // 3. The host work directory and copy_in.
-    let base = preflight::workdir_base().map_err(ExecFailure::Host)?;
+    let base = preflight::cached_workdir_base().map_err(ExecFailure::Host)?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let work_dir = base
         .join(std::process::id().to_string())
@@ -343,21 +342,23 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
 
     // 4. Hardening artifacts. `RIVER_HARDENING=off` disables only these two;
     //    namespaces, the read-only rootfs and the cap drop stay.
-    let seccomp_programs = if hardening_off {
-        Vec::new()
+    let seccomp_programs: &'static [BpfProgram] = if hardening_off {
+        &[]
     } else {
-        let programs = seccomp::build_programs().map_err(ExecFailure::Host)?;
-        let sizes: Vec<String> = programs.iter().map(|p| p.len().to_string()).collect();
-        log(
-            debug,
-            &format!("seccomp programs ({} instructions)", sizes.join(" + ")),
-        );
+        let programs = seccomp::cached_programs().map_err(ExecFailure::Host)?;
+        if debug {
+            let sizes: Vec<String> = programs.iter().map(|p| p.len().to_string()).collect();
+            log(
+                debug,
+                &format!("seccomp programs ({} instructions)", sizes.join(" + ")),
+            );
+        }
         programs
     };
     let landlock_masks = if hardening_off {
         None
     } else {
-        let masks = landlock::compute_masks();
+        let masks = landlock::cached_masks();
         if masks.is_none() {
             log(
                 debug,
@@ -475,7 +476,6 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         .into_iter()
         .flatten()
         .max(),
-        nproc: p.proc_limit,
         nofile: p.open_file_limit,
         stack: p.stack_limit_bytes,
         as_bytes: p.address_space_limit_bytes,
@@ -495,9 +495,9 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         envp_ptrs,
         exec_candidates,
         cwd: cstring(&p.cwd)?,
-        stdin_file: p.stdin_file.as_deref().map(|s| cstring(s)).transpose()?,
-        stdout_file: p.stdout_file.as_deref().map(|s| cstring(s)).transpose()?,
-        stderr_file: p.stderr_file.as_deref().map(|s| cstring(s)).transpose()?,
+        stdin_file: p.stdin_file.as_deref().map(cstring).transpose()?,
+        stdout_file: p.stdout_file.as_deref().map(cstring).transpose()?,
+        stderr_file: p.stderr_file.as_deref().map(cstring).transpose()?,
         stdin_pipe_r: stdin_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
         stdout_pipe_w: stdout_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
         stderr_pipe_w: stderr_child.as_ref().map_or(-1, |fd| fd.as_raw_fd()),
@@ -802,16 +802,17 @@ fn classify(
             }),
         );
     }
-    if let Some(limit) = p.memory_limit_bytes {
-        if metrics.memory_used_bytes >= limit && exit_code != Some(0) {
-            return (
-                "MLE".to_string(),
-                Some(format!(
-                    "memory used {} bytes, at or above memory_limit_bytes={limit}",
-                    metrics.memory_used_bytes
-                )),
-            );
-        }
+    if let Some(limit) = p.memory_limit_bytes
+        && metrics.memory_used_bytes >= limit
+        && exit_code != Some(0)
+    {
+        return (
+            "MLE".to_string(),
+            Some(format!(
+                "memory used {} bytes, at or above memory_limit_bytes={limit}",
+                metrics.memory_used_bytes
+            )),
+        );
     }
 
     // TLE: our wall kill, SIGXCPU from RLIMIT_CPU, or the post-run cpu.stat
@@ -831,16 +832,16 @@ fn classify(
             Some("cpu time limit reached (SIGXCPU)".to_string()),
         );
     }
-    if let Some(limit) = p.cpu_time_limit_ms {
-        if metrics.cpu_time_used_ms > limit {
-            return (
-                "TLE".to_string(),
-                Some(format!(
-                    "cpu time used {} ms exceeds cpu_time_limit_ms={limit}",
-                    metrics.cpu_time_used_ms
-                )),
-            );
-        }
+    if let Some(limit) = p.cpu_time_limit_ms
+        && metrics.cpu_time_used_ms > limit
+    {
+        return (
+            "TLE".to_string(),
+            Some(format!(
+                "cpu time used {} ms exceeds cpu_time_limit_ms={limit}",
+                metrics.cpu_time_used_ms
+            )),
+        );
     }
 
     // AC/RE.

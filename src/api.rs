@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::exec::{self, CopyInValue, ExecFailure, ExecParams};
@@ -223,9 +224,8 @@ impl River {
         // ------------------------------------------------------- run, GIL-free
         let outcome = py
             .detach(|| exec::run(&self.rootfs, &params))
-            .map(|outcome| build_result(py, outcome))
             .map_err(|failure| failure_to_err(py, failure))?;
-        Ok(outcome)
+        build_result(py, outcome)
     }
 }
 
@@ -246,16 +246,19 @@ fn str_or_path(py: Python<'_>, value: Py<PyAny>) -> PyResult<String> {
 }
 
 fn is_pathlike(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-    let os = py.import("os")?;
-    let pathlike = os.getattr("PathLike")?;
-    let builtins = py.import("builtins")?;
-    let isinstance = builtins.getattr("isinstance")?;
-    isinstance.call1((value, pathlike))?.extract()
+    static PATHLIKE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let pathlike = PATHLIKE.get_or_try_init(py, || {
+        py.import("os")?.getattr("PathLike").map(|obj| obj.unbind())
+    })?;
+    value.is_instance(pathlike.bind(py))
 }
 
 fn fspath(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<String> {
-    let os = py.import("os")?;
-    let resolved = os.getattr("fspath")?.call1((value,))?;
+    static FSPATH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let fspath_fn = FSPATH.get_or_try_init(py, || {
+        py.import("os")?.getattr("fspath").map(|obj| obj.unbind())
+    })?;
+    let resolved = fspath_fn.bind(py).call1((value,))?;
     resolved
         .extract::<String>()
         .map_err(|_| PyTypeError::new_err("paths must be str, not bytes"))
@@ -360,7 +363,11 @@ fn failure_to_err(py: Python<'_>, failure: ExecFailure) -> PyErr {
             // (This function returns PyErr, not PyResult, so the ? operator
             // is unavailable here.)
             let err = CopyOutError::new_err(format!("copy_out {key:?}: {reason}"));
-            if let Err(setattr_err) = err.value(py).setattr("result", build_result(py, *result)) {
+            let res = match build_result(py, *result) {
+                Ok(r) => r,
+                Err(build_err) => return build_err,
+            };
+            if let Err(setattr_err) = err.value(py).setattr("result", res) {
                 return setattr_err;
             }
             err
@@ -377,12 +384,12 @@ fn failure_to_err(py: Python<'_>, failure: ExecFailure) -> PyErr {
 }
 
 /// `Outcome` (plain Rust) → `ExecResult`.
-fn build_result(py: Python<'_>, outcome: exec::Outcome) -> ExecResult {
+fn build_result(py: Python<'_>, outcome: exec::Outcome) -> PyResult<ExecResult> {
     let files = PyDict::new(py);
     for (key, data) in outcome.files {
-        let _ = files.set_item(key, PyBytes::new(py, &data));
+        files.set_item(key, PyBytes::new(py, &data))?;
     }
-    ExecResult {
+    Ok(ExecResult {
         status: outcome.status,
         exit_code: outcome.exit_code,
         signal: outcome.signal,
@@ -393,7 +400,7 @@ fn build_result(py: Python<'_>, outcome: exec::Outcome) -> ExecResult {
         stderr: outcome.stderr.map(|data| PyBytes::new(py, &data).unbind()),
         files: files.unbind(),
         error: outcome.error,
-    }
+    })
 }
 
 /// Immutable outcome of one `River.exec()`.
@@ -427,6 +434,7 @@ impl ExecResult {
         files = None,
         error = None,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         status: String,

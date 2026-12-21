@@ -107,7 +107,7 @@ def test_stdout_file_over_limit_is_ole(river_):
 
 
 def test_fork_bomb_is_capped_by_proc_limit(river_):
-    # proc_limit=16 (pids.max + RLIMIT_NPROC): once the tree holds 16
+    # proc_limit=16 (cgroup pids.max): once the tree holds 16
     # processes os.fork() fails with EAGAIN, the parent notices, prints and
     # exits cleanly — the bomb never gets out.
     result = py(

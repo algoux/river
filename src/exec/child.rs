@@ -153,17 +153,29 @@ unsafe fn run(spec: &ChildSpec) -> ! {
             c"tmpfs",
             c"./dev/shm",
             Some(c"tmpfs"),
-            0,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             Some(c"mode=1777"),
         );
         if e != 0 {
             fail(spec, Step::MountShm, e);
         }
-        let e = mount::mount(c"mqueue", c"./dev/mqueue", Some(c"mqueue"), 0, None);
+        let e = mount::mount(
+            c"mqueue",
+            c"./dev/mqueue",
+            Some(c"mqueue"),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            None,
+        );
         if e != 0 {
             fail(spec, Step::MountMqueue, e);
         }
-        let e = mount::mount(c"tmpfs", c"./tmp", Some(c"tmpfs"), 0, Some(c"mode=1777"));
+        let e = mount::mount(
+            c"tmpfs",
+            c"./tmp",
+            Some(c"tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(c"mode=1777"),
+        );
         if e != 0 {
             fail(spec, Step::MountTmp, e);
         }
@@ -301,15 +313,6 @@ unsafe fn run(spec: &ChildSpec) -> ! {
                 fail(spec, Step::RlimitFsize, errno());
             }
         }
-        if let Some(v) = spec.rlimits.nproc {
-            let rl = libc::rlimit {
-                rlim_cur: v,
-                rlim_max: v,
-            };
-            if libc::setrlimit(libc::RLIMIT_NPROC, &rl) != 0 {
-                fail(spec, Step::RlimitNproc, errno());
-            }
-        }
         if let Some(v) = spec.rlimits.nofile {
             let rl = libc::rlimit {
                 rlim_cur: v,
@@ -359,7 +362,7 @@ unsafe fn run(spec: &ChildSpec) -> ! {
                 fail(spec, Step::Landlock, e);
             }
         }
-        for program in &spec.seccomp_programs {
+        for program in spec.seccomp_programs {
             let e = seccomp::install(program);
             if e != 0 {
                 fail(spec, Step::Seccomp, e);
@@ -376,12 +379,29 @@ unsafe fn run(spec: &ChildSpec) -> ! {
         unsafe { fail(spec, Step::Chdir, errno()) };
     }
 
-    // i: stdio (`child.stdio`).
-    // SAFETY: open/dup2 on `ChildSpec` paths and fds.
+    // i: stdio (`child.stdio`), then mark every inherited fd >= 3 CLOEXEC
+    //    so non-CLOEXEC fds from the host process cannot leak into the sandbox
+    //    (keeping `sync_fd` open until a successful execve).
+    // SAFETY: open/dup2 on `ChildSpec` paths and fds, followed by close_range(2).
     let e = unsafe { set_up_stdio(spec) };
     if e != 0 {
         // SAFETY: reports (step, errno) on the sync socket and exits.
         unsafe { fail(spec, Step::Stdio, e) };
+    }
+    // CLOSE_RANGE_CLOEXEC from <linux/close_range.h> (Linux 5.11+).
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    // SAFETY: bare close_range(2) syscall; marks fds >= 3 as CLOEXEC.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if r < 0 {
+        // SAFETY: reports (step, errno) on the sync socket and exits.
+        unsafe { fail(spec, Step::CloseFds, errno()) };
     }
 
     // j: execve. A successful execve never returns; the CLOEXEC sync socket
@@ -392,8 +412,8 @@ unsafe fn run(spec: &ChildSpec) -> ! {
         for candidate in &spec.exec_candidates {
             libc::execve(
                 candidate.as_ptr(),
-                spec.argv_ptrs.as_ptr() as *const *const libc::c_char,
-                spec.envp_ptrs.as_ptr() as *const *const libc::c_char,
+                spec.argv_ptrs.as_ptr(),
+                spec.envp_ptrs.as_ptr(),
             );
             last_errno = errno();
         }

@@ -20,6 +20,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust format, clippy, and unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --lib --tests -- -D warnings
+          cargo test --lib
+
+      - name: Ruff lint and format check
+        uses: astral-sh/setup-uv@v5
+
+      - run: |
+          uvx ruff check .
+          uvx ruff format --check .
+
   manylinux-x86_64:
     runs-on: ubuntu-latest
     steps:
