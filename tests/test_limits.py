@@ -248,3 +248,53 @@ def test_set_limits_write_their_knobs(river_):
     assert knobs["memory.swap.max"] == "0"
     assert knobs["memory.oom.group"] == "1"
     assert knobs["pids.max"] == "16"
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="tmpfs size cap is Linux-only")
+def test_tmpfs_size_tracks_memory_limit(river_):
+    limit = 32 * MB
+    res = py(
+        river_,
+        (
+            "import os; "
+            "print(*(os.statvfs(p).f_frsize * os.statvfs(p).f_blocks "
+            "for p in ('/tmp', '/dev/shm')))"
+        ),
+        memory_limit_bytes=limit,
+    )
+    assert res.status == "AC", (res.stderr, res.error)
+    tmp_size, shm_size = (int(x) for x in res.stdout.decode().split())
+    assert tmp_size == limit
+    assert shm_size == limit
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="tmpfs size cap is Linux-only")
+def test_tmpfs_size_rounds_up_to_page_size(river_):
+    limit = 32 * MB + 1
+    res = py(
+        river_,
+        (
+            "import os; "
+            "print(*(f'{os.statvfs(p).f_frsize},{os.statvfs(p).f_frsize * os.statvfs(p).f_blocks}' "
+            "for p in ('/tmp', '/dev/shm')))"
+        ),
+        memory_limit_bytes=limit,
+    )
+    assert res.status == "AC", (res.stderr, res.error)
+    for token in res.stdout.decode().split():
+        page_size, total = (int(x) for x in token.split(","))
+        expected = ((limit + page_size - 1) // page_size) * page_size
+        assert total == expected
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="cgroup v2 post-exec accounting is Linux-only")
+def test_post_exec_cpu_and_wall_accounting(river_):
+    res = py(
+        river_,
+        "import time; time.sleep(0.15)",
+        cpu_time_limit_ms=1000,
+        wall_time_limit_ms=2000,
+    )
+    assert res.status == "AC", (res.stderr, res.error)
+    assert res.wall_time_used_ms >= 100
+    assert res.cpu_time_used_ms < res.wall_time_used_ms

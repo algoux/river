@@ -177,6 +177,7 @@ pub struct ChildSpec {
     pub seccomp_programs: &'static [BpfProgram],
     pub landlock_masks: Option<landlock::Masks>,
     pub rlimits: RlimitSpec,
+    pub tmpfs_opts: CString,
     pub sync_fd: RawFd,
 }
 
@@ -392,6 +393,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         seccomp_programs,
         landlock_masks,
         rlimits,
+        tmpfs_opts: tmpfs_mount_opts(p.memory_limit_bytes),
         sync_fd: sync_child.as_raw_fd(),
     };
 
@@ -460,9 +462,9 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         kill_child(pid, pidfd.as_raw_fd());
         return Err(parent_setup("parent.go", e, "sync socket".to_string()));
     }
-    let wall_deadline = p
+    let wall_limit = p
         .wall_time_limit_ms
-        .map(|ms| t0 + Duration::from_millis(ms.min(365 * 24 * 3600 * 1000)));
+        .map(|ms| Duration::from_millis(ms.min(365 * 24 * 3600 * 1000)));
     let supervise_input = supervise::Input {
         pid,
         pidfd,
@@ -473,7 +475,8 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         stdin_bytes: p.stdin.clone().unwrap_or_default(),
         stdout_limit_bytes: p.stdout_limit_bytes,
         stderr_limit_bytes: p.stderr_limit_bytes,
-        wall_deadline,
+        t0,
+        wall_limit,
         cgroup: run_cg.clone(),
     };
     let (supervised, stdout_buf, stderr_buf) = match supervise::run(supervise_input) {
@@ -491,7 +494,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
     // 10. Reap and interpret the sync report (ExecSetupError).
     let wait_status = waitpid_blocking(pid);
     let (exit_code, signal) = decode_status(wait_status);
-    let wall_time_used_ms = t0.elapsed().as_millis() as u64;
+    let wall_time_used_ms = supervised.wall_time_used_ms;
     log(
         debug,
         &format!("child reaped: exit_code={exit_code:?} signal={signal:?}"),
@@ -501,7 +504,7 @@ pub fn run(rootfs: &Path, p: &ExecParams) -> Result<Outcome, ExecFailure> {
         return Err(decode_setup_error(raw_step, errno, &p.executable));
     }
 
-    let metrics = run_cg.finish();
+    let metrics = run_cg.finish(supervised.cpu_baseline_usec);
     log(
         debug,
         &format!(
@@ -702,6 +705,7 @@ fn prepare_interact_child(
         seccomp_programs,
         landlock_masks,
         rlimits,
+        tmpfs_opts: tmpfs_mount_opts(p.memory_limit_bytes),
         sync_fd: sync_child.as_raw_fd(),
     };
 
@@ -892,7 +896,8 @@ pub fn interact(
         common::effective_wall_limit_ms(sol_params.wall_time_limit_ms, opts.wall_time_limit_ms);
     let int_wall_ms =
         common::effective_wall_limit_ms(inter_params.wall_time_limit_ms, opts.wall_time_limit_ms);
-    let cap_deadline = |ms: u64| t0 + Duration::from_millis(ms.min(365 * 24 * 3600 * 1000));
+    let cap_duration = |ms: u64| Duration::from_millis(ms.min(365 * 24 * 3600 * 1000));
+    let overall_wall_deadline = opts.wall_time_limit_ms.map(|ms| t0 + cap_duration(ms));
 
     let pair = match supervise::run_pair(
         supervise::PairParticipant {
@@ -901,7 +906,7 @@ pub fn interact(
             sync: sol.sync_parent,
             stderr: sol.stderr_parent,
             stderr_limit_bytes: sol_params.stderr_limit_bytes,
-            wall_deadline: sol_wall_ms.map(cap_deadline),
+            wall_limit: sol_params.wall_time_limit_ms.map(cap_duration),
             cgroup: sol.run_cg.clone(),
         },
         supervise::PairParticipant {
@@ -910,10 +915,11 @@ pub fn interact(
             sync: inter.sync_parent,
             stderr: inter.stderr_parent,
             stderr_limit_bytes: inter_params.stderr_limit_bytes,
-            wall_deadline: int_wall_ms.map(cap_deadline),
+            wall_limit: inter_params.wall_time_limit_ms.map(cap_duration),
             cgroup: inter.run_cg.clone(),
         },
         t0,
+        overall_wall_deadline,
         opts.grace_period_ms,
     ) {
         Ok(value) => value,
@@ -935,16 +941,16 @@ pub fn interact(
     let (int_exit, int_sig) = decode_status(int_wait);
 
     if let Some((raw_step, errno)) = pair.solution.supervised.setup_error {
-        let _ = sol.run_cg.finish();
-        let _ = inter.run_cg.finish();
+        let _ = sol.run_cg.finish(0);
+        let _ = inter.run_cg.finish(0);
         return Err(common::tag_setup_failure(
             InteractRole::Solution,
             decode_setup_error(raw_step, errno, &sol_params.executable),
         ));
     }
     if let Some((raw_step, errno)) = pair.interactor.supervised.setup_error {
-        let _ = sol.run_cg.finish();
-        let _ = inter.run_cg.finish();
+        let _ = sol.run_cg.finish(0);
+        let _ = inter.run_cg.finish(0);
         return Err(common::tag_setup_failure(
             InteractRole::Interactor,
             decode_setup_error(raw_step, errno, &inter_params.executable),
@@ -952,8 +958,12 @@ pub fn interact(
     }
 
     // 8. Finish both cgroups and classify independent verdicts.
-    let sol_metrics = sol.run_cg.finish();
-    let int_metrics = inter.run_cg.finish();
+    let sol_metrics = sol
+        .run_cg
+        .finish(pair.solution.supervised.cpu_baseline_usec);
+    let int_metrics = inter
+        .run_cg
+        .finish(pair.interactor.supervised.cpu_baseline_usec);
 
     let sol_terminated_by_peer = pair.peer_killed_solution && sol_exit != Some(0);
     let sol_peer_grace = if sol_terminated_by_peer {
@@ -966,7 +976,7 @@ pub fn interact(
     let (sol_status, sol_error) = classify(
         sol_exit,
         sol_sig,
-        pair.solution.finished_at_ms,
+        pair.solution.supervised.wall_time_used_ms,
         &pair.solution.supervised,
         &sol_metrics,
         &sol_file_over,
@@ -978,7 +988,7 @@ pub fn interact(
     let (int_status, int_error) = classify(
         int_exit,
         int_sig,
-        pair.interactor.finished_at_ms,
+        pair.interactor.supervised.wall_time_used_ms,
         &pair.interactor.supervised,
         &int_metrics,
         &int_file_over,
@@ -992,7 +1002,7 @@ pub fn interact(
         exit_code: sol_exit,
         signal: sol_sig,
         cpu_time_used_ms: sol_metrics.cpu_time_used_ms,
-        wall_time_used_ms: pair.solution.finished_at_ms,
+        wall_time_used_ms: pair.solution.supervised.wall_time_used_ms,
         memory_used_bytes: sol_metrics.memory_used_bytes,
         stdout: None,
         stderr: if sol_params.stderr_file.is_some() {
@@ -1008,7 +1018,7 @@ pub fn interact(
         exit_code: int_exit,
         signal: int_sig,
         cpu_time_used_ms: int_metrics.cpu_time_used_ms,
-        wall_time_used_ms: pair.interactor.finished_at_ms,
+        wall_time_used_ms: pair.interactor.supervised.wall_time_used_ms,
         memory_used_bytes: int_metrics.memory_used_bytes,
         stdout: None,
         stderr: if inter_params.stderr_file.is_some() {
@@ -1069,6 +1079,14 @@ pub fn interact(
     }
 
     Ok(interact_outcome)
+}
+
+fn tmpfs_mount_opts(memory_limit_bytes: Option<u64>) -> CString {
+    match memory_limit_bytes {
+        Some(bytes) => CString::new(format!("mode=1777,size={bytes}"))
+            .expect("numeric tmpfs mount options contain no NUL"),
+        None => CString::new("mode=1777").expect("static tmpfs mount options contain no NUL"),
+    }
 }
 
 fn decode_setup_error(raw_step: u32, errno: i32, executable: &str) -> ExecFailure {

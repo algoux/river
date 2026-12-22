@@ -241,24 +241,36 @@ impl RunCgroup {
         }
     }
 
-    /// Wait for the teardown, read `cpu.stat` / `memory.peak` /
-    /// `memory.events`, then `rmdir`. The run already
-    /// happened, so an unreadable file degrades to zero instead of failing.
-    pub fn finish(&self) -> RunMetrics {
-        if !self.wait_empty(Duration::from_secs(5)) {
-            // A process refuses to die (D state, say): force the kill once
-            // more, wait a little longer, then read what is still there.
-            self.kill();
-            self.wait_empty(Duration::from_secs(2));
-        }
-        let cpu_time_used_ms = read_trim(&self.dir.join("cpu.stat"))
+    /// Reads `usage_usec` from `cpu.stat` (returns 0 if unreadable).
+    /// Called at `execve` completion to establish a setup-free baseline and
+    /// again in `finish()` to compute the user program's CPU time.
+    pub fn read_cpu_usage_usec(&self) -> u64 {
+        read_trim(&self.dir.join("cpu.stat"))
             .ok()
             .and_then(|s| {
                 s.lines()
                     .find_map(|l| l.strip_prefix("usage_usec "))
                     .and_then(|usec| usec.trim().parse::<u64>().ok())
             })
-            .map_or(0, |usec| usec.div_ceil(1000));
+            .unwrap_or(0)
+    }
+
+    /// Wait for the teardown, read `cpu.stat` / `memory.peak` /
+    /// `memory.events`, then `rmdir`. `cpu_baseline_usec` (captured right at
+    /// `execve`) is subtracted so sandbox setup overhead does not pollute the
+    /// user program's CPU time. The run already happened, so an unreadable file
+    /// degrades to zero instead of failing.
+    pub fn finish(&self, cpu_baseline_usec: u64) -> RunMetrics {
+        if !self.wait_empty(Duration::from_secs(5)) {
+            // A process refuses to die (D state, say): force the kill once
+            // more, wait a little longer, then read what is still there.
+            self.kill();
+            self.wait_empty(Duration::from_secs(2));
+        }
+        let cpu_time_used_ms = self
+            .read_cpu_usage_usec()
+            .saturating_sub(cpu_baseline_usec)
+            .div_ceil(1000);
         let memory_used_bytes = read_trim(&self.dir.join("memory.peak"))
             .ok()
             .and_then(|s| s.parse::<u64>().ok())

@@ -50,10 +50,13 @@ pub struct Input {
     pub stdin_bytes: Vec<u8>,
     pub stdout_limit_bytes: Option<u64>,
     pub stderr_limit_bytes: Option<u64>,
-    /// The absolute wall-clock deadline measured from "go"
-    /// (`None` = no limit). Firing means river killed the run and the
-    /// verdict is `TLE` — see `Supervised::wall_timeout`.
-    pub wall_deadline: Option<Instant>,
+    /// Timestamp right before sending `"go"`; used as the initial wall-clock
+    /// reference before `execve` completes.
+    pub t0: Instant,
+    /// Wall-clock time limit (`None` = no limit). Initially armed from `t0`
+    /// and re-armed from `execve` completion (`TOKEN_SYNC` EOF) so sandbox
+    /// setup time does not eat into the user program's budget.
+    pub wall_limit: Option<Duration>,
     /// Kills go through the run cgroup (`cgroup.kill`).
     pub cgroup: Arc<RunCgroup>,
 }
@@ -69,6 +72,13 @@ pub struct Supervised {
     /// counterpart (→ `OLE`); a stream sitting exactly at its cap is fine.
     pub stdout_over: bool,
     pub stderr_over: bool,
+    /// Wall-clock duration in milliseconds from `execve` completion (`TOKEN_SYNC`
+    /// EOF) to child exit (`TOKEN_PIDFD`), falling back to `t0` if `execve`
+    /// never completed.
+    pub wall_time_used_ms: u64,
+    /// `cpu.stat` `usage_usec` captured at `execve` completion (0 if the child
+    /// already exited in the same epoll batch).
+    pub cpu_baseline_usec: u64,
 }
 
 /// Supervise failure: on every variant the child was already killed and
@@ -120,6 +130,10 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
     // verdict needs what was actually produced, not what was kept.
     let mut stdout_total: u64 = 0;
     let mut stderr_total: u64 = 0;
+    let mut wall_deadline = input.wall_limit.map(|d| input.t0 + d);
+    let mut exec_started_at: Option<Instant> = None;
+    let mut pid_exited_at: Option<Instant> = None;
+    let mut cpu_baseline_usec: u64 = 0;
     let mut setup_error = None;
     let mut pid_exited = false;
     let mut sync_done = false;
@@ -144,7 +158,7 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
         // remaining wall budget. `pid_exited` guards
         // the boundary race: a child that died just before the deadline
         // finished on its own — no kill, no TLE.
-        let timeout: libc::c_int = match input.wall_deadline {
+        let timeout: libc::c_int = match wall_deadline {
             Some(deadline) if !wall_fired && !pid_exited => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -165,6 +179,7 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
 
         // Event dispatch. `break` cannot carry a value out of a `for`, so a
         // failure is parked and breaks the outer loop right after.
+        let pid_in_batch = events.iter().any(|e| e.data.u64() == TOKEN_PIDFD);
         let mut failure: Option<Error> = None;
         for event in &events {
             if failure.is_some() {
@@ -173,6 +188,7 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
             match event.data.u64() {
                 TOKEN_PIDFD => {
                     pid_exited = true;
+                    pid_exited_at = Some(Instant::now());
                     // The child (pid 1 of the new pid namespace) is gone; the
                     // kernel killed the rest of the namespace with it.
                     let _ = epoll::delete(&epfd, input.pidfd.as_fd());
@@ -182,9 +198,19 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
                     let n = read_sync(input.sync.as_raw_fd(), &mut msg);
                     if n == std::mem::size_of::<SyncMsg>() as usize {
                         setup_error = Some((msg.step, msg.errno));
+                    } else {
+                        // EOF — the CLOEXEC socket closed at execve. Align the
+                        // wall clock and snapshot setup CPU usage (only if the
+                        // child has not already exited in this same batch).
+                        let now = Instant::now();
+                        exec_started_at = Some(now);
+                        if !pid_exited && !pid_in_batch {
+                            cpu_baseline_usec = input.cgroup.read_cpu_usage_usec();
+                        }
+                        if let Some(limit) = input.wall_limit {
+                            wall_deadline = Some(now + limit);
+                        }
                     }
-                    // n == 0: EOF — the CLOEXEC socket closed at execve.
-                    // Short reads cannot happen on SOCK_SEQPACKET.
                     sync_done = true;
                     let _ = epoll::delete(&epfd, input.sync.as_fd());
                 }
@@ -293,11 +319,30 @@ pub fn run(mut input: Input) -> Result<(Supervised, Vec<u8>, Vec<u8>), Error> {
                 wall_timeout: wall_fired,
                 stdout_over,
                 stderr_over,
+                wall_time_used_ms: compute_wall_time_ms(input.t0, exec_started_at, pid_exited_at),
+                cpu_baseline_usec,
             },
             stdout_buf,
             stderr_buf,
         )
     })
+}
+
+fn compute_wall_time_ms(
+    t0: Instant,
+    exec_started_at: Option<Instant>,
+    pid_exited_at: Option<Instant>,
+) -> u64 {
+    let end = pid_exited_at.unwrap_or_else(Instant::now);
+    let start = exec_started_at.unwrap_or(t0);
+    end.saturating_duration_since(start).as_millis() as u64
+}
+
+fn clamp_deadline(own: Option<Instant>, overall: Option<Instant>) -> Option<Instant> {
+    match (own, overall) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// One participant in a dual-sandbox `interact()` supervision loop.
@@ -308,8 +353,9 @@ pub struct PairParticipant {
     /// Parent read end of stderr pipe; `None` when `stderr_file` is used.
     pub stderr: Option<OwnedFd>,
     pub stderr_limit_bytes: Option<u64>,
-    /// Effective wall-clock deadline (`min(own, overall)`).
-    pub wall_deadline: Option<Instant>,
+    /// This participant's own wall-clock duration (`None` = no per-process limit).
+    /// Re-armed at its `execve` completion and clamped by `overall_wall_deadline`.
+    pub wall_limit: Option<Duration>,
     pub cgroup: Arc<RunCgroup>,
 }
 
@@ -334,6 +380,10 @@ struct ParticipantState {
     setup_error: Option<(u32, i32)>,
     pid_exited: bool,
     finished_at_ms: u64,
+    exec_started_at: Option<Instant>,
+    pid_exited_at: Option<Instant>,
+    cpu_baseline_usec: u64,
+    wall_deadline: Option<Instant>,
     sync_done: bool,
     stderr_eof: bool,
     wall_fired: bool,
@@ -342,13 +392,17 @@ struct ParticipantState {
 }
 
 impl ParticipantState {
-    fn new(has_stderr: bool) -> Self {
+    fn new(has_stderr: bool, wall_deadline: Option<Instant>) -> Self {
         Self {
             stderr_buf: Vec::new(),
             stderr_total: 0,
             setup_error: None,
             pid_exited: false,
             finished_at_ms: 0,
+            exec_started_at: None,
+            pid_exited_at: None,
+            cpu_baseline_usec: 0,
+            wall_deadline,
             sync_done: false,
             stderr_eof: !has_stderr,
             wall_fired: false,
@@ -361,13 +415,19 @@ impl ParticipantState {
         self.pid_exited && self.sync_done && self.stderr_eof
     }
 
-    fn into_outcome(self) -> ParticipantSupervised {
+    fn into_outcome(self, t0: Instant) -> ParticipantSupervised {
         ParticipantSupervised {
             supervised: Supervised {
                 setup_error: self.setup_error,
                 wall_timeout: self.wall_fired,
                 stdout_over: false,
                 stderr_over: self.stderr_over,
+                wall_time_used_ms: compute_wall_time_ms(
+                    t0,
+                    self.exec_started_at,
+                    self.pid_exited_at,
+                ),
+                cpu_baseline_usec: self.cpu_baseline_usec,
             },
             stderr_buf: self.stderr_buf,
             finished_at_ms: self.finished_at_ms,
@@ -381,6 +441,7 @@ pub fn run_pair(
     sol: PairParticipant,
     inter: PairParticipant,
     t0: Instant,
+    overall_wall_deadline: Option<Instant>,
     grace_period_ms: Option<u64>,
 ) -> Result<PairSupervised, Error> {
     let epfd = epoll::create(epoll::CreateFlags::CLOEXEC).map_err(io_fail("epoll_create"))?;
@@ -403,8 +464,14 @@ pub fn run_pair(
         add(fd, TOKEN_INT_STDERR).map_err(io_fail("epoll add interactor stderr"))?;
     }
 
-    let mut sol_state = ParticipantState::new(sol.stderr.is_some());
-    let mut int_state = ParticipantState::new(inter.stderr.is_some());
+    let mut sol_state = ParticipantState::new(
+        sol.stderr.is_some(),
+        clamp_deadline(sol.wall_limit.map(|d| t0 + d), overall_wall_deadline),
+    );
+    let mut int_state = ParticipantState::new(
+        inter.stderr.is_some(),
+        clamp_deadline(inter.wall_limit.map(|d| t0 + d), overall_wall_deadline),
+    );
     let mut first_exited: Option<InteractRole> = None;
     let mut grace_deadline: Option<Instant> = None;
     let mut peer_killed_solution = false;
@@ -418,7 +485,7 @@ pub fn run_pair(
 
         // Check individual/overall wall deadlines first so a genuine TLE is
         // never misclassified as a peer kill.
-        if let Some(deadline) = sol.wall_deadline
+        if let Some(deadline) = sol_state.wall_deadline
             && !sol_state.wall_fired
             && !sol_state.pid_exited
         {
@@ -429,7 +496,7 @@ pub fn run_pair(
                 timeout = timeout.min((deadline - now).as_millis() as i64);
             }
         }
-        if let Some(deadline) = inter.wall_deadline
+        if let Some(deadline) = int_state.wall_deadline
             && !int_state.wall_fired
             && !int_state.pid_exited
         {
@@ -459,6 +526,8 @@ pub fn run_pair(
             Err(e) => break Err(Error::Io(format!("epoll_wait: {e}"))),
         }
 
+        let sol_pid_in_batch = events.iter().any(|e| e.data.u64() == TOKEN_SOL_PIDFD);
+        let int_pid_in_batch = events.iter().any(|e| e.data.u64() == TOKEN_INT_PIDFD);
         let mut failure: Option<Error> = None;
         for event in &events {
             if failure.is_some() {
@@ -466,16 +535,20 @@ pub fn run_pair(
             }
             match event.data.u64() {
                 TOKEN_SOL_PIDFD => {
+                    let now = Instant::now();
                     sol_state.pid_exited = true;
-                    sol_state.finished_at_ms = t0.elapsed().as_millis() as u64;
+                    sol_state.pid_exited_at = Some(now);
+                    sol_state.finished_at_ms = now.saturating_duration_since(t0).as_millis() as u64;
                     if first_exited.is_none() {
                         first_exited = Some(InteractRole::Solution);
                     }
                     let _ = epoll::delete(&epfd, sol.pidfd.as_fd());
                 }
                 TOKEN_INT_PIDFD => {
+                    let now = Instant::now();
                     int_state.pid_exited = true;
-                    int_state.finished_at_ms = t0.elapsed().as_millis() as u64;
+                    int_state.pid_exited_at = Some(now);
+                    int_state.finished_at_ms = now.saturating_duration_since(t0).as_millis() as u64;
                     if first_exited.is_none() {
                         first_exited = Some(InteractRole::Interactor);
                     }
@@ -486,6 +559,16 @@ pub fn run_pair(
                     let n = read_sync(sol.sync.as_raw_fd(), &mut msg);
                     if n == std::mem::size_of::<SyncMsg>() {
                         sol_state.setup_error = Some((msg.step, msg.errno));
+                    } else {
+                        let now = Instant::now();
+                        sol_state.exec_started_at = Some(now);
+                        if !sol_state.pid_exited && !sol_pid_in_batch {
+                            sol_state.cpu_baseline_usec = sol.cgroup.read_cpu_usage_usec();
+                        }
+                        sol_state.wall_deadline = clamp_deadline(
+                            sol.wall_limit.map(|limit| now + limit),
+                            overall_wall_deadline,
+                        );
                     }
                     sol_state.sync_done = true;
                     let _ = epoll::delete(&epfd, sol.sync.as_fd());
@@ -495,6 +578,16 @@ pub fn run_pair(
                     let n = read_sync(inter.sync.as_raw_fd(), &mut msg);
                     if n == std::mem::size_of::<SyncMsg>() {
                         int_state.setup_error = Some((msg.step, msg.errno));
+                    } else {
+                        let now = Instant::now();
+                        int_state.exec_started_at = Some(now);
+                        if !int_state.pid_exited && !int_pid_in_batch {
+                            int_state.cpu_baseline_usec = inter.cgroup.read_cpu_usage_usec();
+                        }
+                        int_state.wall_deadline = clamp_deadline(
+                            inter.wall_limit.map(|limit| now + limit),
+                            overall_wall_deadline,
+                        );
                     }
                     int_state.sync_done = true;
                     let _ = epoll::delete(&epfd, inter.sync.as_fd());
@@ -607,8 +700,8 @@ pub fn run_pair(
     }
 
     result.map(|_| PairSupervised {
-        solution: sol_state.into_outcome(),
-        interactor: int_state.into_outcome(),
+        solution: sol_state.into_outcome(t0),
+        interactor: int_state.into_outcome(t0),
         first_exited,
         peer_killed_solution,
     })

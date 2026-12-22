@@ -154,7 +154,7 @@ unsafe fn run(spec: &ChildSpec) -> ! {
             c"./dev/shm",
             Some(c"tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            Some(c"mode=1777"),
+            Some(spec.tmpfs_opts.as_c_str()),
         );
         if e != 0 {
             fail(spec, Step::MountShm, e);
@@ -174,7 +174,7 @@ unsafe fn run(spec: &ChildSpec) -> ! {
             c"./tmp",
             Some(c"tmpfs"),
             libc::MS_NOSUID | libc::MS_NODEV,
-            Some(c"mode=1777"),
+            Some(spec.tmpfs_opts.as_c_str()),
         );
         if e != 0 {
             fail(spec, Step::MountTmp, e);
