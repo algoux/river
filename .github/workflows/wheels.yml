@@ -1,6 +1,6 @@
-# Build wheels for Linux, macOS, and Windows on every push to master.
+# Build wheels for Linux and Windows on every push to master.
 # Linux integration tests require a delegated cgroup and docker-exported rootfs
-# (run on development machines); macOS and Windows run the full non-Linux pytest
+# (run on development machines); Windows runs the full non-Linux pytest
 # suite directly on the hosted runners.
 name: wheels
 
@@ -58,36 +58,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: river-sandbox-manylinux-x86_64
-          path: dist/*.whl
-          if-no-files-found: error
-
-  macos-arm64:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: astral-sh/setup-uv@v5
-
-      - name: Rust clippy and unit tests
-        run: |
-          cargo clippy --lib --tests -- -D warnings
-          cargo test --lib
-
-      - name: Build wheel and run pytest
-        run: |
-          uv sync --python 3.12 --extra test
-          uvx maturin build --release --locked -i .venv/bin/python -o dist
-          uv pip install --python .venv/bin/python --force-reinstall dist/*.whl
-          uv run --no-sync python -c "import river; print(river.doctor())"
-          uv run --no-sync pytest -x
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: river-sandbox-macos-arm64
           path: dist/*.whl
           if-no-files-found: error
 

@@ -1,4 +1,4 @@
-# Push a tag (v*) to publish: builds Linux, macOS, and Windows wheels plus
+# Push a tag (v*) to publish: builds Linux and Windows wheels plus
 # the sdist, attaches them to a GitHub Release, and uploads them to PyPI as
 # the `river-sandbox` distribution (`river_sandbox-<version>-...whl`).
 name: release
@@ -32,24 +32,6 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  build-macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v5
-
-      - name: Build the macOS wheel
-        run: |
-          uv sync --python 3.12 --extra test
-          uvx maturin build --release --locked -i .venv/bin/python -o dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: river-sandbox-macos
-          path: dist/*.whl
-          if-no-files-found: error
-
   build-windows:
     runs-on: windows-latest
     steps:
@@ -69,7 +51,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +68,7 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
 
   publish-pypi:
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
