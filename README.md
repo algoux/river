@@ -21,11 +21,14 @@ The API section below is the complete surface, in one page.
 
 ### Linux (production sandbox)
 
-- Linux ≥ 6.8, x86_64.
+- Linux ≥ 6.8, x86_64 or aarch64 (the rootfs must match the host architecture).
 - systemd with the unified cgroup v2 hierarchy, and a cgroup subtree delegated
   to your user.
 - Unprivileged user namespaces: `user.max_user_namespaces > 0`, and on Ubuntu
   ≥ 23.10 also `kernel.apparmor_restrict_unprivileged_userns = 0`.
+- Kernel Landlock support for filesystem write filtering; on kernels without
+  Landlock (`ENOSYS`) river runs with that hardening layer disabled, and the
+  `landlock_abi` row of `river.doctor()` reports it.
 
 ### Windows & macOS (development / testing mode)
 
@@ -47,8 +50,8 @@ print(river.doctor())
 
 ## Install
 
-Linux x86_64, Python ≥ 3.12. The PyPI distribution is `river-sandbox`, the
-import name stays `river`:
+Linux x86_64 or aarch64, Python ≥ 3.12. The PyPI distribution is
+`river-sandbox`, the import name stays `river`:
 
 ```sh
 pip install river-sandbox

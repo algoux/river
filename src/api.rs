@@ -798,3 +798,17 @@ pub fn _seccomp_table() -> Vec<(String, i64)> {
         Vec::new()
     }
 }
+
+/// `_seccomp_never_table()` for the test-suite: the syscalls seccomp always
+/// refuses, as `(name, number)`. Not part of the public API.
+#[pyfunction]
+pub fn _seccomp_never_table() -> Vec<(String, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        exec::seccomp::never_table()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}

@@ -68,9 +68,8 @@ macro_rules! syscalls {
 pub const ALLOWED: &[(&str, libc::c_long)] = syscalls![
     // process & identity
     SYS_exit, SYS_exit_group, SYS_execve, SYS_execveat,
-    SYS_fork, SYS_vfork,
     SYS_wait4, SYS_waitid,
-    SYS_getpid, SYS_getppid, SYS_gettid, SYS_getpgrp, SYS_getpgid,
+    SYS_getpid, SYS_getppid, SYS_gettid, SYS_getpgid,
     SYS_setpgid, SYS_getsid, SYS_setsid,
     SYS_kill, SYS_tgkill, SYS_tkill, SYS_pidfd_open, SYS_pidfd_send_signal,
     SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo,
@@ -78,52 +77,52 @@ pub const ALLOWED: &[(&str, libc::c_long)] = syscalls![
     SYS_setgroups, SYS_setuid, SYS_setgid, SYS_setreuid, SYS_setregid,
     SYS_setresuid, SYS_setresgid, SYS_getresuid, SYS_getresgid,
     SYS_setfsuid, SYS_setfsgid,
-    SYS_capget, SYS_capset, SYS_prctl, SYS_arch_prctl, SYS_personality,
+    SYS_capget, SYS_capset, SYS_prctl, SYS_personality,
     SYS_set_tid_address, SYS_set_robust_list, SYS_get_robust_list, SYS_rseq,
     SYS_umask,
     // signals
     SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_rt_sigpending, SYS_rt_sigsuspend,
     SYS_rt_sigtimedwait, SYS_rt_sigreturn, SYS_sigaltstack, SYS_signalfd4,
-    SYS_pause, SYS_restart_syscall, SYS_alarm, SYS_getitimer, SYS_setitimer,
+    SYS_restart_syscall, SYS_getitimer, SYS_setitimer,
     // memory
     SYS_brk, SYS_mmap, SYS_munmap, SYS_mprotect, SYS_mremap, SYS_madvise,
     SYS_msync, SYS_mincore, SYS_mlock, SYS_mlock2, SYS_munlock,
     SYS_mlockall, SYS_munlockall, SYS_membarrier, SYS_memfd_create,
     // files
-    SYS_open, SYS_openat, SYS_openat2, SYS_creat, SYS_close, SYS_close_range,
+    SYS_openat, SYS_openat2, SYS_close, SYS_close_range,
     SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_pwrite64,
     SYS_preadv, SYS_pwritev, SYS_preadv2, SYS_pwritev2, SYS_lseek,
-    SYS_dup, SYS_dup2, SYS_dup3, SYS_fcntl, SYS_flock, SYS_ioctl,
-    SYS_stat, SYS_fstat, SYS_lstat, SYS_newfstatat, SYS_statx,
-    SYS_statfs, SYS_fstatfs, SYS_readlink, SYS_readlinkat,
-    SYS_getdents, SYS_getdents64,
-    SYS_access, SYS_faccessat, SYS_faccessat2,
+    SYS_dup, SYS_dup3, SYS_fcntl, SYS_flock, SYS_ioctl,
+    SYS_fstat, SYS_newfstatat, SYS_statx,
+    SYS_statfs, SYS_fstatfs, SYS_readlinkat,
+    SYS_getdents64,
+    SYS_faccessat, SYS_faccessat2,
     SYS_chdir, SYS_fchdir, SYS_getcwd,
-    SYS_mkdir, SYS_mkdirat, SYS_rmdir, SYS_unlink, SYS_unlinkat,
-    SYS_rename, SYS_renameat, SYS_renameat2,
-    SYS_link, SYS_linkat, SYS_symlink, SYS_symlinkat,
-    SYS_chmod, SYS_fchmod, SYS_fchmodat, SYS_fchmodat2,
-    SYS_chown, SYS_fchown, SYS_lchown, SYS_fchownat,
+    SYS_mkdirat, SYS_unlinkat,
+    SYS_renameat, SYS_renameat2,
+    SYS_linkat, SYS_symlinkat,
+    SYS_fchmod, SYS_fchmodat,
+    SYS_fchown, SYS_fchownat,
     SYS_truncate, SYS_ftruncate, SYS_fallocate, SYS_fadvise64,
     SYS_sync_file_range, SYS_readahead,
-    SYS_utime, SYS_utimes, SYS_utimensat, SYS_futimesat,
+    SYS_utimensat,
     SYS_fsync, SYS_fdatasync, SYS_sendfile, SYS_copy_file_range,
     SYS_splice, SYS_tee, SYS_vmsplice,
     // the capability check still refuses device nodes in /work
-    SYS_mknod, SYS_mknodat,
+    SYS_mknodat,
     // shutil.copystat lists and copies them
     SYS_getxattr, SYS_lgetxattr, SYS_fgetxattr,
     SYS_setxattr, SYS_lsetxattr, SYS_fsetxattr,
     SYS_listxattr, SYS_llistxattr, SYS_flistxattr,
     SYS_removexattr, SYS_lremovexattr, SYS_fremovexattr,
     // pipes & readiness
-    SYS_pipe, SYS_pipe2, SYS_eventfd, SYS_eventfd2,
-    SYS_poll, SYS_ppoll, SYS_select, SYS_pselect6,
-    SYS_epoll_create, SYS_epoll_create1, SYS_epoll_ctl, SYS_epoll_wait,
+    SYS_pipe2, SYS_eventfd2,
+    SYS_ppoll, SYS_pselect6,
+    SYS_epoll_create1, SYS_epoll_ctl,
     SYS_epoll_pwait, SYS_epoll_pwait2,
-    SYS_inotify_init, SYS_inotify_init1, SYS_inotify_add_watch, SYS_inotify_rm_watch,
+    SYS_inotify_init1, SYS_inotify_add_watch, SYS_inotify_rm_watch,
     // time & accounting
-    SYS_time, SYS_gettimeofday, SYS_clock_gettime, SYS_clock_getres,
+    SYS_gettimeofday, SYS_clock_gettime, SYS_clock_getres,
     SYS_nanosleep, SYS_clock_nanosleep,
     SYS_timer_create, SYS_timer_settime, SYS_timer_gettime, SYS_timer_getoverrun,
     SYS_timer_delete,
@@ -146,10 +145,85 @@ pub const ALLOWED: &[(&str, libc::c_long)] = syscalls![
     SYS_mseal,
 ];
 
+/// Legacy x86_64 syscalls absent from the asm-generic ABI (aarch64 and
+/// friends): there glibc issues the modern equivalents already in `ALLOWED`
+/// (`openat`, `clone`, `newfstatat`, `mkdirat`, `pipe2`, `rt_sigsuspend`,
+/// `setitimer`, `getpgid`, `clock_gettime`, ...), so listing them there is
+/// unnecessary and their `libc::SYS_*` constants do not exist.
+#[cfg(target_arch = "x86_64")]
+#[rustfmt::skip]
+const ALLOWED_X86_64: &[(&str, libc::c_long)] = syscalls![
+    SYS_fork, SYS_vfork, SYS_getpgrp, SYS_arch_prctl, SYS_pause, SYS_alarm,
+    SYS_open, SYS_creat, SYS_dup2, SYS_stat, SYS_lstat, SYS_readlink, SYS_getdents,
+    SYS_access, SYS_mkdir, SYS_rmdir, SYS_unlink, SYS_rename, SYS_link, SYS_symlink,
+    SYS_chmod, SYS_chown, SYS_lchown, SYS_utime, SYS_utimes, SYS_futimesat, SYS_mknod,
+    SYS_pipe, SYS_eventfd, SYS_poll, SYS_select, SYS_epoll_create, SYS_epoll_wait,
+    SYS_inotify_init, SYS_time,
+];
+
+#[cfg(not(target_arch = "x86_64"))]
+const ALLOWED_X86_64: &[(&str, libc::c_long)] = &[];
+
 /// `map_shadow_stack` (<asm/unistd.h>, 6.6): harmless (a shadow-stack
 /// mapping in the caller's own address space), and glibc on CET hardware
 /// needs it for every thread. libc 0.2 has no constant yet.
 const MAP_SHADOW_STACK: libc::c_long = 453;
+
+/// `fchmodat2` (<asm/unistd.h>, 6.6): number 452 on both x86_64 and
+/// asm-generic (aarch64), but libc 0.2.191 does not export `SYS_fchmodat2`
+/// on every architecture yet.
+const NR_FCHMODAT2: libc::c_long = 452;
+
+/// Syscalls that must stay outside the allowlist whatever happens to
+/// the table: the former denylist, plus the attack surface it missed
+/// (legacy AIO, `modify_ldt`, the NUMA calls, `pkey_*`, the newer
+/// mount-API and process syscalls). Shared with the test-suite's raw
+/// probes via `never_table()`.
+#[rustfmt::skip]
+const NEVER_ALLOWED: &[(&str, libc::c_long)] = syscalls![
+    // mount family
+    SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot,
+    SYS_fsopen, SYS_fsconfig, SYS_fsmount, SYS_fspick,
+    SYS_move_mount, SYS_open_tree, SYS_mount_setattr,
+    // kernel attack surface
+    SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev,
+    SYS_bpf, SYS_perf_event_open,
+    SYS_keyctl, SYS_add_key, SYS_request_key,
+    SYS_userfaultfd, SYS_io_uring_setup, SYS_io_uring_enter,
+    SYS_io_uring_register, SYS_kcmp, SYS_pidfd_getfd,
+    SYS_name_to_handle_at, SYS_open_by_handle_at, SYS_memfd_secret,
+    SYS_lookup_dcookie,
+    SYS_io_setup, SYS_io_destroy, SYS_io_getevents,
+    SYS_io_submit, SYS_io_cancel,
+    SYS_mbind, SYS_set_mempolicy, SYS_get_mempolicy,
+    SYS_migrate_pages, SYS_move_pages,
+    SYS_pkey_alloc, SYS_pkey_free, SYS_pkey_mprotect,
+    SYS_process_madvise, SYS_process_mrelease,
+    // system level
+    SYS_reboot, SYS_kexec_load, SYS_kexec_file_load,
+    SYS_init_module, SYS_finit_module, SYS_delete_module,
+    SYS_swapon, SYS_swapoff,
+    SYS_settimeofday, SYS_clock_settime, SYS_clock_adjtime,
+    SYS_adjtimex, SYS_sethostname, SYS_setdomainname,
+    SYS_acct, SYS_quotactl, SYS_quotactl_fd, SYS_nfsservctl,
+    SYS_syslog, SYS_vhangup,
+    // fanotify, namespaces, self-restriction nobody needs
+    SYS_fanotify_init, SYS_fanotify_mark,
+    SYS_unshare, SYS_setns,
+    SYS_seccomp, SYS_landlock_create_ruleset,
+    SYS_landlock_add_rule, SYS_landlock_restrict_self,
+];
+
+/// Architecture-specific entries of `NEVER_ALLOWED` whose `libc` constants
+/// do not exist on asm-generic ABIs.
+#[cfg(target_arch = "x86_64")]
+#[rustfmt::skip]
+const NEVER_ALLOWED_X86_64: &[(&str, libc::c_long)] = syscalls![
+    SYS_modify_ldt, SYS_ioperm, SYS_iopl, SYS_sysfs, SYS__sysctl, SYS_uselib,
+];
+
+#[cfg(not(target_arch = "x86_64"))]
+const NEVER_ALLOWED_X86_64: &[(&str, libc::c_long)] = &[];
 
 /// `clone` flags that create or join a namespace.
 const CLONE_NS_FLAGS: [u64; 9] = [
@@ -191,9 +265,13 @@ pub fn build_programs() -> Result<Vec<BpfProgram>, String> {
     };
 
     // 1. the allowlist: listed -> Allow, anything else -> EPERM.
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
-        ALLOWED.iter().map(|&(_, nr)| (nr, Vec::new())).collect();
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = ALLOWED
+        .iter()
+        .chain(ALLOWED_X86_64.iter())
+        .map(|&(_, nr)| (nr, Vec::new()))
+        .collect();
     rules.insert(MAP_SHADOW_STACK, Vec::new());
+    rules.insert(NR_FCHMODAT2, Vec::new());
     rules.insert(libc::SYS_clone, vec![clone_rule()?]);
     rules.insert(libc::SYS_socket, socket_rules()?);
     rules.insert(libc::SYS_setsockopt, setsockopt_rules()?);
@@ -221,13 +299,26 @@ pub fn table() -> Vec<(String, i64)> {
     let bare = |name: &str| name.strip_prefix("SYS_").unwrap_or(name).to_string();
     ALLOWED
         .iter()
+        .chain(ALLOWED_X86_64.iter())
         .map(|&(name, nr)| (bare(name), nr))
         .chain([
             (bare("map_shadow_stack"), MAP_SHADOW_STACK),
+            (bare("fchmodat2"), NR_FCHMODAT2),
             (bare("clone"), libc::SYS_clone),
             (bare("socket"), libc::SYS_socket),
             (bare("setsockopt"), libc::SYS_setsockopt),
         ])
+        .collect()
+}
+
+/// The syscalls seccomp always refuses, as `(name, number)` — the raw-probe
+/// counterpart of `table()` (`river._river._seccomp_never_table`).
+pub fn never_table() -> Vec<(String, i64)> {
+    let bare = |name: &str| name.strip_prefix("SYS_").unwrap_or(name).to_string();
+    NEVER_ALLOWED
+        .iter()
+        .chain(NEVER_ALLOWED_X86_64.iter())
+        .map(|&(name, nr)| (bare(name), nr))
         .collect()
 }
 
@@ -384,56 +475,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    /// `AUDIT_ARCH_X86_64` (<linux/audit.h>): the arch the programs are
+    /// `AUDIT_ARCH_*` (<linux/audit.h>): the arch the programs are
     /// compiled for; seccompiler's copy is private.
-    const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 183 | 0x8000_0000 | 0x4000_0000;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    compile_error!("the seccomp unit tests have no AUDIT_ARCH constant for this architecture");
 
     const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+    #[cfg(target_arch = "x86_64")]
     const KILL_PROCESS: u32 = libc::SECCOMP_RET_KILL_PROCESS;
 
     const fn errno(value: i32) -> u32 {
         libc::SECCOMP_RET_ERRNO | value as u32
     }
-
-    /// Syscalls that must stay outside the allowlist whatever happens to
-    /// the table: the former denylist, plus the attack surface it missed
-    /// (legacy AIO, `modify_ldt`, the NUMA calls, `pkey_*`, the newer
-    /// mount-API and process syscalls).
-    #[rustfmt::skip]
-    const NEVER_ALLOWED: &[libc::c_long] = &[
-        // mount family
-        libc::SYS_mount, libc::SYS_umount2, libc::SYS_pivot_root, libc::SYS_chroot,
-        libc::SYS_fsopen, libc::SYS_fsconfig, libc::SYS_fsmount, libc::SYS_fspick,
-        libc::SYS_move_mount, libc::SYS_open_tree, libc::SYS_mount_setattr,
-        // kernel attack surface
-        libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev,
-        libc::SYS_bpf, libc::SYS_perf_event_open,
-        libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key,
-        libc::SYS_userfaultfd, libc::SYS_io_uring_setup, libc::SYS_io_uring_enter,
-        libc::SYS_io_uring_register, libc::SYS_kcmp, libc::SYS_pidfd_getfd,
-        libc::SYS_name_to_handle_at, libc::SYS_open_by_handle_at, libc::SYS_memfd_secret,
-        libc::SYS_lookup_dcookie, libc::SYS_modify_ldt,
-        libc::SYS_io_setup, libc::SYS_io_destroy, libc::SYS_io_getevents,
-        libc::SYS_io_submit, libc::SYS_io_cancel,
-        libc::SYS_mbind, libc::SYS_set_mempolicy, libc::SYS_get_mempolicy,
-        libc::SYS_migrate_pages, libc::SYS_move_pages,
-        libc::SYS_pkey_alloc, libc::SYS_pkey_free, libc::SYS_pkey_mprotect,
-        libc::SYS_process_madvise, libc::SYS_process_mrelease,
-        // system level
-        libc::SYS_reboot, libc::SYS_kexec_load, libc::SYS_kexec_file_load,
-        libc::SYS_init_module, libc::SYS_finit_module, libc::SYS_delete_module,
-        libc::SYS_swapon, libc::SYS_swapoff,
-        libc::SYS_settimeofday, libc::SYS_clock_settime, libc::SYS_clock_adjtime,
-        libc::SYS_adjtimex, libc::SYS_sethostname, libc::SYS_setdomainname,
-        libc::SYS_acct, libc::SYS_quotactl, libc::SYS_quotactl_fd, libc::SYS_nfsservctl,
-        libc::SYS_ioperm, libc::SYS_iopl, libc::SYS_syslog, libc::SYS_sysfs,
-        libc::SYS__sysctl, libc::SYS_uselib, libc::SYS_vhangup,
-        // fanotify, namespaces, self-restriction nobody needs
-        libc::SYS_fanotify_init, libc::SYS_fanotify_mark,
-        libc::SYS_unshare, libc::SYS_setns,
-        libc::SYS_seccomp, libc::SYS_landlock_create_ruleset,
-        libc::SYS_landlock_add_rule, libc::SYS_landlock_restrict_self,
-    ];
 
     /// `struct seccomp_data` as the programs read it: `nr` at 0, `arch`
     /// at 4, `args` from 16, one `u64` each.
@@ -447,7 +504,7 @@ mod tests {
     fn call(nr: libc::c_long, args: [u64; 6]) -> Data {
         Data {
             nr: nr as u32,
-            arch: AUDIT_ARCH_X86_64,
+            arch: AUDIT_ARCH,
             args,
         }
     }
@@ -558,6 +615,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn x32_numbers_are_killed() {
         let programs = programs();
         // -1 is "no syscall" (0xffffffff): the bit is set, so it dies too.
@@ -635,6 +693,8 @@ mod tests {
         let listed = listed();
         let leaked: Vec<_> = NEVER_ALLOWED
             .iter()
+            .chain(NEVER_ALLOWED_X86_64.iter())
+            .map(|&(_, nr)| nr)
             .filter(|nr| listed.contains(nr))
             .collect();
         assert!(leaked.is_empty(), "in the allowlist: {leaked:?}");

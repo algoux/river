@@ -15,9 +15,10 @@ river 是一个 Python 库：把任意程序放进一个以调用方提供的 ro
 
 ### Linux（生产级沙箱）
 
-- Linux ≥ 6.8，x86_64。
+- Linux ≥ 6.8，x86_64 或 aarch64（rootfs 架构须与宿主机一致）。
 - systemd，统一 cgroup v2 层级，并且有一棵委派给你的用户的 cgroup 子树。
 - 非特权用户命名空间：`user.max_user_namespaces > 0`；在 Ubuntu ≥ 23.10 上还需要 `kernel.apparmor_restrict_unprivileged_userns = 0`。
+- 内核支持 Landlock 以提供文件写过滤；内核未提供 Landlock（`ENOSYS`）时 river 会跳过这一层加固，`river.doctor()` 的 `landlock_abi` 项会如实显示。
 
 ### Windows 与 macOS（开发 / 测试模式）
 
@@ -34,7 +35,7 @@ print(river.doctor())
 
 ## 安装
 
-Linux x86_64，Python ≥ 3.12。PyPI 上的发行名是 `river-sandbox`，导入名仍然是 `river`：
+Linux x86_64 或 aarch64，Python ≥ 3.12。PyPI 上的发行名是 `river-sandbox`，导入名仍然是 `river`：
 
 ```sh
 pip install river-sandbox
@@ -177,4 +178,3 @@ uv run pytest -x
 ```
 
 代码格式与导入顺序统一交给 ruff：`uv run ruff check . && uv run ruff format .`。
-

@@ -21,7 +21,11 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,6 +62,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: river-sandbox-manylinux-x86_64
+          path: dist/*.whl
+          if-no-files-found: error
+
+  manylinux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same manylinux2014 command on a native arm64 hosted runner; aarch64
+      # lands on the same manylinux2014 baseline (glibc 2.17).
+      - name: Build the wheel
+        run: >
+          docker run --rm -v "$PWD:/io" ghcr.io/pyo3/maturin:latest
+          build --release --locked -i python3.12 -o /io/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-manylinux-aarch64
           path: dist/*.whl
           if-no-files-found: error
 

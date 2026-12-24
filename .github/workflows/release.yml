@@ -1,6 +1,6 @@
-# Push a tag (v*) to publish: builds Linux and Windows wheels plus
-# the sdist, attaches them to a GitHub Release, and uploads them to PyPI as
-# the `river-sandbox` distribution (`river_sandbox-<version>-...whl`).
+# Push a tag (v*) to publish: builds Linux (x86_64 and aarch64) and Windows
+# wheels plus the sdist, attaches them to a GitHub Release, and uploads them
+# to PyPI as the `river-sandbox` distribution (`river_sandbox-<version>-...whl`).
 name: release
 
 on:
@@ -32,6 +32,22 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-linux-aarch64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the Linux aarch64 wheel
+        run: >
+          docker run --rm -v "$PWD:/io" ghcr.io/pyo3/maturin:latest
+          build --release --locked -i python3.12 -o /io/dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: river-sandbox-linux-aarch64
+          path: dist/*.whl
+          if-no-files-found: error
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -51,7 +67,7 @@ jobs:
           if-no-files-found: error
 
   github-release:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-linux-aarch64, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +84,7 @@ jobs:
         run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
 
   publish-pypi:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-linux-aarch64, build-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

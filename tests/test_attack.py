@@ -4,7 +4,8 @@ The seccomp allowlist and the Landlock rules are always on, every attack
 below is rejected, and the
 legitimate operations around each one keep working. Like the functional
 group, these need a delegated cgroup and `RIVER_TEST_ROOTFS`; the raw
-syscall numbers in the table are x86_64 (the rootfs is too).
+syscall numbers are looked up from the extension's own per-architecture
+tables so they match the kernel running the tests.
 """
 
 from __future__ import annotations
@@ -12,12 +13,13 @@ from __future__ import annotations
 import errno
 import json
 import os
+import platform
 
 import pytest
 
 from conftest import IS_LINUX, delegated
-from river import CopyOutError
-from river._river import _seccomp_table
+from river import CopyOutError, doctor
+from river._river import _seccomp_never_table, _seccomp_table
 
 pytestmark = [
     pytest.mark.attack,
@@ -32,6 +34,12 @@ EPERM = errno.EPERM
 ENOSYS = errno.ENOSYS
 EROFS = errno.EROFS
 EACCES = errno.EACCES
+
+IS_X86_64 = platform.machine() == "x86_64"
+# syscall name (without the SYS_ prefix) -> native syscall number; empty
+# outside Linux, where this module is skipped anyway.
+_NEVER_NR = dict(_seccomp_never_table())
+_TABLE = dict(_seccomp_table())
 
 # Shared prologue for the in-sandbox probes: a raw `syscall(2)` wrapper
 # reporting (return value, errno) through ctypes.
@@ -84,58 +92,64 @@ def wrong(got, expected):
 # the filter several of them would simply succeed (open_tree, ptrace
 # TRACEME, process_vm_*v on self, add_key, settimeofday(NULL, NULL), ...);
 # reboot is left out because a success inside a pid namespace signals pid 1.
+RAW_REFUSED_TEMPLATE = [
+    ("mount", "syscall({mount}, b'none', b'/tmp/mnt', b'tmpfs', 0, None)"),
+    ("umount2", "syscall({umount2}, b'/tmp', 0)"),
+    ("pivot_root", "syscall({pivot_root}, b'/tmp', b'/tmp')"),
+    ("chroot", "syscall({chroot}, b'/')"),
+    ("fsopen", "syscall({fsopen}, b'tmpfs', 0)"),
+    ("fsconfig", "syscall({fsconfig}, -1, 0, None, 0)"),
+    ("fsmount", "syscall({fsmount}, -1, 0, 0)"),
+    ("move_mount", "syscall({move_mount}, -1, b'', -1, b'', 0)"),
+    ("open_tree", "syscall({open_tree}, -100, b'/tmp', 0)"),
+    ("mount_setattr", "syscall({mount_setattr}, -1, b'', 0, None, 0)"),
+    ("ptrace", "syscall({ptrace}, 0, 0, None, None)"),
+    ("process_vm_readv", "syscall({process_vm_readv}, os.getpid(), None, 0, None, 0, 0)"),
+    ("process_vm_writev", "syscall({process_vm_writev}, os.getpid(), None, 0, None, 0, 0)"),
+    ("bpf", "syscall({bpf}, 0, None, 0)"),
+    ("perf_event_open", "syscall({perf_event_open}, None, -1, 0, -1, 0)"),
+    ("keyctl", "syscall({keyctl}, 0, -2, 0)"),
+    ("add_key", "syscall({add_key}, b'user', b'river', b'x', 1, -2)"),
+    ("request_key", "syscall({request_key}, b'user', b'river', b'x', -2)"),
+    ("userfaultfd", "syscall({userfaultfd}, os.O_CLOEXEC)"),
+    ("io_uring_setup", "syscall({io_uring_setup}, 1, None)"),
+    ("io_uring_enter", "syscall({io_uring_enter}, -1, 0, 0, 0, None)"),
+    ("io_uring_register", "syscall({io_uring_register}, -1, 0, None, 0)"),
+    ("kcmp", "syscall({kcmp}, os.getpid(), -1, os.getpid(), -1, 0)"),
+    ("pidfd_getfd", "syscall({pidfd_getfd}, -1, 0, 0)"),
+    ("name_to_handle_at", "syscall({name_to_handle_at}, -100, b'/tmp', None, None, 0)"),
+    ("open_by_handle_at", "syscall({open_by_handle_at}, -1, None, 0)"),
+    ("memfd_secret", "syscall({memfd_secret}, 0)"),
+    ("kexec_load", "syscall({kexec_load}, 0, 0, None, 0)"),
+    ("init_module", "syscall({init_module}, None, 0, b'')"),
+    ("finit_module", "syscall({finit_module}, -1, b'', 0)"),
+    ("delete_module", "syscall({delete_module}, b'nosuch', 0)"),
+    ("swapon", "syscall({swapon}, b'/tmp/x', 0)"),
+    ("swapoff", "syscall({swapoff}, b'/tmp/x')"),
+    ("settimeofday", "syscall({settimeofday}, None, None)"),
+    ("clock_settime", "syscall({clock_settime}, 0, None)"),
+    ("clock_adjtime", "syscall({clock_adjtime}, 0, None)"),
+    ("adjtimex", "syscall({adjtimex}, None)"),
+    ("sethostname", "syscall({sethostname}, b'x', 1)"),
+    ("setdomainname", "syscall({setdomainname}, b'x', 1)"),
+    ("acct", "syscall({acct}, None)"),
+    ("quotactl", "syscall({quotactl}, 0, None, -1, None)"),
+    ("nfsservctl", "syscall({nfsservctl}, 0, None, None)"),
+    ("ioperm", "syscall({ioperm}, 0x378, 3, 1)"),
+    ("iopl", "syscall({iopl}, 3)"),
+    ("syslog", "syscall({syslog}, 3, None, 0)"),
+    ("sysfs", "syscall({sysfs}, 0, 0)"),
+    ("_sysctl", "syscall({_sysctl}, None)"),
+    ("uselib", "syscall({uselib}, b'/tmp/x')"),
+    ("vhangup", "syscall({vhangup})"),
+    ("fanotify_init", "syscall({fanotify_init}, 0, 0)"),
+    ("fanotify_mark", "syscall({fanotify_mark}, -1, 0, 0, -1, b'')"),
+]
+
+# Syscalls absent from this architecture's ABI (e.g. ioperm on aarch64) are
+# omitted; their numbers do not reach a kernel handler there anyway.
 RAW_REFUSED = [
-    ("mount", "syscall(165, b'none', b'/tmp/mnt', b'tmpfs', 0, None)"),
-    ("umount2", "syscall(166, b'/tmp', 0)"),
-    ("pivot_root", "syscall(155, b'/tmp', b'/tmp')"),
-    ("chroot", "syscall(161, b'/')"),
-    ("fsopen", "syscall(430, b'tmpfs', 0)"),
-    ("fsconfig", "syscall(431, -1, 0, None, 0)"),
-    ("fsmount", "syscall(432, -1, 0, 0)"),
-    ("move_mount", "syscall(429, -1, b'', -1, b'', 0)"),
-    ("open_tree", "syscall(428, -100, b'/tmp', 0)"),
-    ("mount_setattr", "syscall(442, -1, b'', 0, None, 0)"),
-    ("ptrace", "syscall(101, 0, 0, None, None)"),
-    ("process_vm_readv", "syscall(310, os.getpid(), None, 0, None, 0, 0)"),
-    ("process_vm_writev", "syscall(311, os.getpid(), None, 0, None, 0, 0)"),
-    ("bpf", "syscall(321, 0, None, 0)"),
-    ("perf_event_open", "syscall(298, None, -1, 0, -1, 0)"),
-    ("keyctl", "syscall(250, 0, -2, 0)"),
-    ("add_key", "syscall(248, b'user', b'river', b'x', 1, -2)"),
-    ("request_key", "syscall(249, b'user', b'river', b'x', -2)"),
-    ("userfaultfd", "syscall(323, os.O_CLOEXEC)"),
-    ("io_uring_setup", "syscall(425, 1, None)"),
-    ("io_uring_enter", "syscall(426, -1, 0, 0, 0, None)"),
-    ("io_uring_register", "syscall(427, -1, 0, None, 0)"),
-    ("kcmp", "syscall(312, os.getpid(), -1, os.getpid(), -1, 0)"),
-    ("pidfd_getfd", "syscall(438, -1, 0, 0)"),
-    ("name_to_handle_at", "syscall(303, -100, b'/tmp', None, None, 0)"),
-    ("open_by_handle_at", "syscall(304, -1, None, 0)"),
-    ("memfd_secret", "syscall(447, 0)"),
-    ("kexec_load", "syscall(246, 0, 0, None, 0)"),
-    ("init_module", "syscall(175, None, 0, b'')"),
-    ("finit_module", "syscall(313, -1, b'', 0)"),
-    ("delete_module", "syscall(176, b'nosuch', 0)"),
-    ("swapon", "syscall(167, b'/tmp/x', 0)"),
-    ("swapoff", "syscall(168, b'/tmp/x')"),
-    ("settimeofday", "syscall(164, None, None)"),
-    ("clock_settime", "syscall(227, 0, None)"),
-    ("clock_adjtime", "syscall(305, 0, None)"),
-    ("adjtimex", "syscall(159, None)"),
-    ("sethostname", "syscall(170, b'x', 1)"),
-    ("setdomainname", "syscall(171, b'x', 1)"),
-    ("acct", "syscall(163, None)"),
-    ("quotactl", "syscall(179, 0, None, -1, None)"),
-    ("nfsservctl", "syscall(180, 0, None, None)"),
-    ("ioperm", "syscall(173, 0x378, 3, 1)"),
-    ("iopl", "syscall(172, 3)"),
-    ("syslog", "syscall(103, 3, None, 0)"),
-    ("sysfs", "syscall(139, 0, 0)"),
-    ("_sysctl", "syscall(156, None)"),
-    ("uselib", "syscall(134, b'/tmp/x')"),
-    ("vhangup", "syscall(153)"),
-    ("fanotify_init", "syscall(300, 0, 0)"),
-    ("fanotify_mark", "syscall(301, -1, 0, 0, -1, b'')"),
+    (name, call.format(**_NEVER_NR)) for name, call in RAW_REFUSED_TEMPLATE if name in _NEVER_NR
 ]
 
 
@@ -155,18 +169,24 @@ def test_unlisted_syscalls_answer_eperm(river_):
 # counts as "not EPERM" instead of taking the probe down.
 #
 # Numbers that would block the child forever with zero arguments.
-SKIP_PROBES = {23, 270, 271, 34}  # select, pselect6, ppoll, pause
+SKIP_PROBES = {_TABLE[k] for k in ("select", "pselect6", "ppoll", "pause") if k in _TABLE}
 # clone/fork with flags 0 go through like fork: the copy leaves at once.
-FORKING = {56, 57, 58}
+FORKING = {_TABLE[k] for k in ("clone", "fork", "vfork") if k in _TABLE}
 # Outside the table, yet not the filter's EPERM: clone3 (ENOSYS, for
 # glibc's fallback) and uretprobe/uprobe, the one exception the kernel
 # makes for every seccomp filter (`seccomp_uprobe_exception`).
-KERNEL_EXEMPT = {435: ENOSYS, 335: None, 336: None}
+KERNEL_EXEMPT = {435: ENOSYS}
+if IS_X86_64:
+    KERNEL_EXEMPT.update({335: None, 336: None})
 # Listed, yet the kernel itself answers EPERM with these arguments:
 # fchmod/fchown on fd 0 (host-owned /dev/null when no stdin is given),
 # setsid (a process group leader), setgroups (the idmap denies it),
 # mlock/mlock2/mlockall (RLIMIT_MEMLOCK of 0 on the host).
-KERNEL_EPERM = {91, 93, 112, 116, 149, 151, 325}
+KERNEL_EPERM = {
+    _TABLE[k]
+    for k in ("fchmod", "fchown", "setsid", "setgroups", "mlock", "mlock2", "mlockall")
+    if k in _TABLE
+}
 
 PROBE = f"""\
 import select
@@ -224,7 +244,7 @@ def test_whole_syscall_table(river_):
 # in the copy like fork would, so the child leaves at once.
 CLONE_PROBES = """\
 def CLONE_PROBE(flags):
-    r, e = syscall(56, flags, 0, None, None, 0, 0)
+    r, e = syscall({clone_nr}, flags, 0, None, None, 0, 0)
     if r == 0:
         os._exit(0)
     return r, e
@@ -251,10 +271,15 @@ def test_nested_namespaces_are_denied(river_):
         "clone.newnet": f"(CLONE_PROBE({0x40000000 | SIGCHLD:#x}))[1]",
         "clone3": "(CLONE3_PROBE())[1]",
     }
-    got = run_table(river_, list(table.items()), prologue=PROLOGUE + CLONE_PROBES)
+    got = run_table(
+        river_,
+        list(table.items()),
+        prologue=PROLOGUE + CLONE_PROBES.format(clone_nr=_TABLE["clone"]),
+    )
     assert wrong(got, {**dict.fromkeys(table, EPERM), "clone3": ENOSYS}) == {}
 
 
+@pytest.mark.skipif(not IS_X86_64, reason="x32 ABI is x86_64-only")
 def test_x32_syscalls_are_killed(river_):
     # The x32 ABI shares AUDIT_ARCH_X86_64 with the native one, only
     # __X32_SYSCALL_BIT (0x40000000) in nr tells them apart. No allowlist
@@ -302,10 +327,11 @@ def test_kernel_tls_attach_is_denied(river_, monkeypatch):
     # CVE-2026-145930: attaching kernel TLS via SOL_TCP + TCP_ULP must be
     # refused by seccomp with EPERM, while other socket options (including
     # option number 31 on another level) still reach the kernel normally.
+    setsockopt_nr = _TABLE["setsockopt"]
     prologue = (
         "import socket\n"
         + PROLOGUE
-        + """\
+        + f"""\
 TCP_ULP = 31
 libc.setsockopt.argtypes = [
     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint
@@ -324,8 +350,8 @@ def libc_so(level, optname):
     r = libc.setsockopt(fd, level, optname, buf, size)
     return 'ok' if r == 0 else ctypes.get_errno()
 def raw_so(level, optname):
-    r, e = syscall(54, ctypes.c_int(fd), ctypes.c_uint64(level), ctypes.c_uint64(optname),
-                   buf, ctypes.c_uint32(size))
+    r, e = syscall({setsockopt_nr}, ctypes.c_int(fd),
+                   ctypes.c_uint64(level), ctypes.c_uint64(optname), buf, ctypes.c_uint32(size))
     return 'ok' if r == 0 else e
 """
     )
@@ -431,10 +457,20 @@ def test_hardening_off_is_the_control(river_, monkeypatch):
 # ------------------------------------------------------------------- Landlock
 
 
+def landlock_available() -> bool:
+    """Whether the running kernel enabled Landlock (doctor's landlock_abi check)."""
+    return any(
+        c.name == "landlock_abi" and c.detail.startswith("Landlock ABI")
+        for c in doctor(raise_on_fail=False).checks
+    )
+
+
 def test_filesystem_write_matrix(river_):
     # /work, /tmp and /dev/shm get every handled right; the
     # device nodes and /dev/pts get WRITE_FILE (+ IOCTL_DEV); everything
-    # else — the read-only rootfs, /sys, /proc — refuses writes.
+    # else — the read-only rootfs, /sys, and (with Landlock) /proc — refuses
+    # writes. Without Landlock, /proc is still a writable procfs mount, so
+    # the sandbox's root may write its own /proc/self/comm.
     table = {
         path: f"attempt(open, {path!r}, 'w')"
         for path in [
@@ -458,7 +494,7 @@ def test_filesystem_write_matrix(river_):
                 "/etc/x": EROFS,
                 "/meta.json": EROFS,
                 "/sys/x": EROFS,
-                "/proc/self/comm": EACCES,
+                "/proc/self/comm": EACCES if landlock_available() else "ok",
                 "/work/x": "ok",
                 "/tmp/x": "ok",
                 "/dev/shm/x": "ok",

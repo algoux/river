@@ -176,3 +176,6 @@ def run_doctor_checks(raise_on_fail: bool) -> list[tuple[str, bool, str, str | N
 
 # Test-suite only: the syscalls the seccomp allowlist lets through.
 def _seccomp_table() -> list[tuple[str, int]]: ...
+
+# Test-suite only: the syscalls the seccomp allowlist always refuses.
+def _seccomp_never_table() -> list[tuple[str, int]]: ...

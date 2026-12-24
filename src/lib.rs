@@ -14,8 +14,8 @@ use pyo3::prelude::*;
 mod _river {
     #[pymodule_export]
     use super::api::{
-        _seccomp_table, CgroupNotDelegatedError, CopyOutError, ExecResult, ExecSetupError,
-        InteractResult, KernelTooOldError, River, RiverError, RootfsError,
+        _seccomp_never_table, _seccomp_table, CgroupNotDelegatedError, CopyOutError, ExecResult,
+        ExecSetupError, InteractResult, KernelTooOldError, River, RiverError, RootfsError,
         UserNamespaceDeniedError, interact,
     };
 
