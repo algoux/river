@@ -11,8 +11,10 @@
 //!    `EPERM` to everything else: the numbers the kernel adds after this
 //!    table was written, x32 numbers, and every syscall that is not
 //!    listed. `clone` matches only without a namespace flag, `socket`
-//!    only for the four families below; any other arguments fall through
-//!    to the same `EPERM`. One thing no filter can refuse: the kernel
+//!    only for the four families below, and `setsockopt` only for calls
+//!    that do not attach kernel TLS (`SOL_TCP` + `TCP_ULP`, CVE-2026-145930);
+//!    any other arguments for these three fall through to `EPERM`. One thing
+//!    no filter can refuse: the kernel
 //!    exempts `uretprobe`/`uprobe` (335/336 on x86_64) from seccomp
 //!    altogether (`seccomp_uprobe_exception`) — they are probe
 //!    bookkeeping, not attack surface.
@@ -46,9 +48,10 @@ macro_rules! syscalls {
     ($($name:ident),* $(,)?) => { &[ $( (stringify!($name), libc::$name) ),* ] };
 }
 
-/// Everything the sandbox may call, by the group that needs it. Anything
-/// not named here answers `EPERM` (`clone` and `socket` are listed in
-/// `table()` as well: they match under argument rules).
+/// Everything the sandbox may call unconditionally, by the group that
+/// needs it. Anything not named here answers `EPERM` (`clone`, `socket`
+/// and `setsockopt` are listed in `table()` as well: they match under
+/// argument rules).
 ///
 /// The table is deliberately as wide as a container runtime's: the
 /// sandbox runs arbitrary programs over an arbitrary rootfs, and an
@@ -134,11 +137,11 @@ pub const ALLOWED: &[(&str, libc::c_long)] = syscalls![
     SYS_sched_getparam, SYS_sched_setparam, SYS_sched_getscheduler,
     SYS_sched_setscheduler, SYS_sched_get_priority_max, SYS_sched_get_priority_min,
     SYS_sched_rr_get_interval, SYS_sched_getattr, SYS_sched_setattr,
-    // sockets; `socket` itself carries argument rules in `build_programs`
+    // sockets; `socket` and `setsockopt` carry argument rules in `build_programs`
     SYS_socketpair, SYS_bind, SYS_listen, SYS_accept, SYS_accept4,
     SYS_connect, SYS_sendto, SYS_recvfrom, SYS_sendmsg, SYS_recvmsg,
     SYS_sendmmsg, SYS_recvmmsg, SYS_shutdown, SYS_getsockname, SYS_getpeername,
-    SYS_setsockopt, SYS_getsockopt,
+    SYS_getsockopt,
     // newer kernels, harmless: sealing one's own mappings
     SYS_mseal,
 ];
@@ -193,6 +196,7 @@ pub fn build_programs() -> Result<Vec<BpfProgram>, String> {
     rules.insert(MAP_SHADOW_STACK, Vec::new());
     rules.insert(libc::SYS_clone, vec![clone_rule()?]);
     rules.insert(libc::SYS_socket, socket_rules()?);
+    rules.insert(libc::SYS_setsockopt, setsockopt_rules()?);
     let allowlist = compile(
         rules,
         SeccompAction::Errno(libc::EPERM as u32),
@@ -222,6 +226,7 @@ pub fn table() -> Vec<(String, i64)> {
             (bare("map_shadow_stack"), MAP_SHADOW_STACK),
             (bare("clone"), libc::SYS_clone),
             (bare("socket"), libc::SYS_socket),
+            (bare("setsockopt"), libc::SYS_setsockopt),
         ])
         .collect()
 }
@@ -252,17 +257,37 @@ fn socket_rules() -> Result<Vec<SeccompRule>, String> {
     ]
     .into_iter()
     .map(|family| {
-        SeccompRule::new(vec![cond(SeccompCmpOp::Eq, family as u64)?])
+        SeccompRule::new(vec![cond(0, SeccompCmpOp::Eq, family as u64)?])
             .map_err(|e| format!("cannot build the socket rules: {e}"))
     })
     .collect()
 }
 
-/// One comparison on `socket`'s `family` (argument 0): an `int`, of which
-/// the kernel reads the low 32 bits — so does `Dword`.
-fn cond(op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
-    SeccompCondition::new(0, SeccompCmpArgLen::Dword, op, value)
-        .map_err(|e| format!("cannot build the socket rules: {e}"))
+/// `setsockopt(2)` allows every option except kernel TLS attachment
+/// (`level == SOL_TCP` and `optname == TCP_ULP`, CVE-2026-145930); the two
+/// rules below are OR-ed and everything else falls through to `EPERM`.
+/// `io_uring_*` and `bpf` are not allowed, so socket options cannot be set
+/// around seccomp through them.
+fn setsockopt_rules() -> Result<Vec<SeccompRule>, String> {
+    [
+        vec![cond(1, SeccompCmpOp::Ne, libc::SOL_TCP as u64)?],
+        vec![
+            cond(1, SeccompCmpOp::Eq, libc::SOL_TCP as u64)?,
+            cond(2, SeccompCmpOp::Ne, libc::TCP_ULP as u64)?,
+        ],
+    ]
+    .into_iter()
+    .map(|conditions| {
+        SeccompRule::new(conditions).map_err(|e| format!("cannot build the setsockopt rules: {e}"))
+    })
+    .collect()
+}
+
+/// One comparison on an `int` argument at `index`, of which the kernel
+/// reads the low 32 bits — so does `Dword`.
+fn cond(index: u8, op: SeccompCmpOp, value: u64) -> Result<SeccompCondition, String> {
+    SeccompCondition::new(index, SeccompCmpArgLen::Dword, op, value)
+        .map_err(|e| format!("cannot build the seccomp condition: {e}"))
 }
 
 /// `__X32_SYSCALL_BIT` (<asm/unistd.h>): x32 syscalls arrive with the

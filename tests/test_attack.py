@@ -298,6 +298,70 @@ def test_allowed_socket_families_still_work(river_):
     assert result.stdout == b"sockets-ok\n"
 
 
+def test_kernel_tls_attach_is_denied(river_, monkeypatch):
+    # CVE-2026-145930: attaching kernel TLS via SOL_TCP + TCP_ULP must be
+    # refused by seccomp with EPERM, while other socket options (including
+    # option number 31 on another level) still reach the kernel normally.
+    prologue = (
+        "import socket\n"
+        + PROLOGUE
+        + """\
+TCP_ULP = 31
+libc.setsockopt.argtypes = [
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint
+]
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.bind(('127.0.0.1', 0))
+listener.listen(1)
+client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+client.connect(listener.getsockname())
+srv, _ = listener.accept()
+fd = client.fileno()
+buf = ctypes.create_string_buffer(b'tls')
+size = ctypes.sizeof(buf)
+def libc_so(level, optname):
+    ctypes.set_errno(0)
+    r = libc.setsockopt(fd, level, optname, buf, size)
+    return 'ok' if r == 0 else ctypes.get_errno()
+def raw_so(level, optname):
+    r, e = syscall(54, ctypes.c_int(fd), ctypes.c_uint64(level), ctypes.c_uint64(optname),
+                   buf, ctypes.c_uint32(size))
+    return 'ok' if r == 0 else e
+"""
+    )
+    table = {
+        "libc_tcp_ulp": "libc_so(socket.SOL_TCP, TCP_ULP)",
+        "raw_tcp_ulp": "raw_so(socket.SOL_TCP, TCP_ULP)",
+        "high_bits_tcp_ulp": (
+            "raw_so(socket.SOL_TCP | (0xdeadbeef << 32), TCP_ULP | (0xcafebabe << 32))"
+        ),
+        "tcp_nodelay": "attempt(client.setsockopt, socket.SOL_TCP, socket.TCP_NODELAY, 1)",
+        "so_keepalive": "attempt(client.setsockopt, socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)",
+        "other_level_opt31": "raw_so(socket.SOL_SOCKET, TCP_ULP)",
+    }
+    got = run_table(river_, list(table.items()), prologue=prologue)
+    expected = {
+        "libc_tcp_ulp": EPERM,
+        "raw_tcp_ulp": EPERM,
+        "high_bits_tcp_ulp": EPERM,
+        "tcp_nodelay": "ok",
+        "so_keepalive": "ok",
+    }
+    assert wrong(got, expected) == {}
+    assert got["other_level_opt31"] != EPERM, got["other_level_opt31"]
+
+    # Control: with seccomp switched off, TCP_ULP is no longer answered by our
+    # filter's EPERM (kernel either accepts the bare ULP attach on a socket with
+    # no keys installed, or refuses it with ENOENT if tls is unloaded).
+    monkeypatch.setenv("RIVER_HARDENING", "off")
+    control = run_table(
+        river_,
+        [("raw_tcp_ulp", "raw_so(socket.SOL_TCP, TCP_ULP)")],
+        prologue=prologue,
+    )
+    assert control["raw_tcp_ulp"] != EPERM, control
+
+
 def test_process_creation_and_pidfd_still_work(river_):
     # fork/vfork/pthread_create all go through clone3 first: it must answer
     # ENOSYS (not EPERM) for glibc to fall back to clone. pidfd_open and
